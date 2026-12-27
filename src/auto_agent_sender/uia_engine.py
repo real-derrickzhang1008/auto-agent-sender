@@ -180,4 +180,12 @@ def inspect_window_uia(
             time.sleep(wake_wait_s)
             total, nodes = _findall_descendants(win, max_nodes=max_nodes)
 
+        # On multi-monitor / per-monitor DPI setups, Electron's outer Window UIA node can
+        # occasionally report (0,0,0,0) while RootWebArea Document holds the true screen rect.
+        if win_info is not None and not win_info.has_positive_size():
+            for n in nodes:
+                if n.control_type == "Document" and n.has_positive_size():
+                    win_info.rect = n.rect
+                    break
+
         return win_info, nodes

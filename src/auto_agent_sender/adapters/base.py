@@ -223,7 +223,22 @@ class BaseAgentAdapter(ABC):
         """Invoke or click an element only after confirming foreground ownership."""
         if get_foreground_hwnd() != hwnd:
             return False
+
+        rect = el.rect
         cx, cy = el.center
+        # If the item is scrolled outside the visible viewport, try UIA ScrollIntoView first
+        if not self._is_point_in_window(cx, cy, win_info) and el.control is not None:
+            try:
+                scroll_pat = el.control.GetScrollItemPattern()
+                if scroll_pat is not None:
+                    scroll_pat.ScrollIntoView()
+                    time.sleep(0.18)
+                    r = el.control.BoundingRectangle
+                    rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                    cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+            except Exception:
+                pass
+
         if self._is_point_in_window(cx, cy, win_info):
             click_screen(cx, cy)
             return True

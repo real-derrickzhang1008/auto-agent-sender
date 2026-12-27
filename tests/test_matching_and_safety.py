@@ -131,14 +131,26 @@ class TestMatchingAndSafety(unittest.TestCase):
             1, 32732, "codex-computer-use-swift", "Overlay", "CodexComputerUseSwiftOverlay", False, (0, 0, 500, 100)
         )
         main_win = WindowInfo(
-            2, 9064, "Codex", "Codex", "Chrome_WidgetWin_1", False, (0, 0, 1600, 1000)
+            2,
+            37104,
+            "ChatGPT",
+            "ChatGPT",
+            "Chrome_WidgetWin_1",
+            False,
+            (2560, 0, 5120, 1400),
+            executable_path=r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
         )
-        win_el = _el("Codex", "Window", (0, 0, 1600, 1000), "")
+        win_el = _el("ChatGPT", "Window", (2560, 0, 5120, 1400), "")
         nodes = [
-            _el("New thread", "Button", (16, 48, 240, 82), ""),
-            _el("Settings", "Button", (16, 940, 240, 980), ""),
-            _el("Refactor auth middleware", "ListItem", (16, 140, 260, 180), ""),
-            _el("Ask Codex anything", "Edit", (400, 880, 1450, 940), "", focusable=True),
+            _el("prj-vpn", "Button", (2573, 497, 2961, 548), "group relative cursor-interaction text-sm"),
+            _el("prj-vpn 的项目操作", "Button", (2871, 505, 2905, 539), "Button-hF5IbA"),
+            _el("在 prj-vpn 中开始新聊天", "Button", (2914, 505, 2948, 539), "Button-hF5IbA"),
+            _el("梳理声优互动产品需求", "Button", (2573, 433, 2961, 483), "group relative cursor-interaction text-sm"),
+            _el("最近", "Button", (2579, 693, 2938, 735), "group/section-toggle"),
+            _el("在项目外开启新聊天", "Button", (2997, 693, 3037, 734), "Button-hF5IbA"),
+            _el("梳理声优互动产品需求", "Button", (2573, 745, 2961, 795), "group relative cursor-interaction text-sm"),
+            _el("排查Codex连接问题", "Button", (2573, 898, 2961, 948), "group relative cursor-interaction text-sm"),
+            _el("和 Codex 一起工作", "Edit", (3468, 1210, 4643, 1277), "ProseMirror", focusable=True),
         ]
         adapter = CodexAdapter(
             lock_checker=lambda: (False, ""),
@@ -150,9 +162,36 @@ class TestMatchingAndSafety(unittest.TestCase):
         self.assertEqual(wins[0].hwnd, 2)
 
         convs = adapter.scan_conversations(2)
-        self.assertEqual([c.title for c in convs], ["Refactor auth middleware"])
+        self.assertEqual([c.title for c in convs], ["梳理声优互动产品需求", "排查Codex连接问题"])
         self.assertIsNotNone(adapter.locate_new_chat_button(win_el, nodes))
         self.assertIsNotNone(adapter.locate_chat_input(win_el, nodes))
+
+        # Cross-section duplicate must resolve cleanly without false CONVERSATION_AMBIGUOUS
+        task = ScheduledTask(
+            name="codex-dry",
+            agent_type=AgentType.CODEX,
+            target_mode=TargetMode.SPECIFIC_CONVERSATION,
+            conversation_title="梳理声优互动产品需求",
+            message="测试",
+            scheduled_at="2026-12-28T09:00:00",
+        )
+        res = adapter.execute_send(task, dry_run=True)
+        self.assertTrue(res.success, res.detail)
+        self.assertEqual(res.matched_conversation, "梳理声优互动产品需求")
+
+    def test_light_palette_has_high_contrast(self) -> None:
+        from PyQt6.QtGui import QPalette
+        from auto_agent_sender.ui.theme import build_light_palette
+
+        pal = build_light_palette()
+        self.assertNotEqual(
+            pal.color(QPalette.ColorRole.Base).name(),
+            pal.color(QPalette.ColorRole.Text).name(),
+        )
+        self.assertNotEqual(
+            pal.color(QPalette.ColorRole.Window).name(),
+            pal.color(QPalette.ColorRole.WindowText).name(),
+        )
 
 
 if __name__ == "__main__":

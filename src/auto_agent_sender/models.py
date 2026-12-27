@@ -106,6 +106,7 @@ class WindowInfo:
     class_name: str
     is_minimized: bool
     rect: tuple[int, int, int, int]  # (left, top, right, bottom)
+    executable_path: str = ""
 
     @property
     def width(self) -> int:

@@ -238,16 +238,18 @@ def is_workstation_locked() -> tuple[bool, str]:
     return False, ""
 
 
-def _get_process_name(pid: int) -> str:
+def _get_process_info(pid: int) -> tuple[str, str]:
+    """Return (process_name_without_ext, full_executable_path)."""
     h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h_proc:
-        return ""
+        return "", ""
     try:
-        size = wintypes.DWORD(512)
-        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(1024)
         if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
-            return os.path.splitext(os.path.basename(buf.value))[0]
-        return ""
+            full_path = buf.value
+            return os.path.splitext(os.path.basename(full_path))[0], full_path
+        return "", ""
     finally:
         kernel32.CloseHandle(h_proc)
 
@@ -279,7 +281,7 @@ def list_top_windows() -> list[WindowInfo]:
         rect = RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         is_min = bool(user32.IsIconic(hwnd))
-        proc_name = _get_process_name(pid.value)
+        proc_name, exe_path = _get_process_info(pid.value)
 
         results.append(
             WindowInfo(
@@ -290,6 +292,7 @@ def list_top_windows() -> list[WindowInfo]:
                 class_name=cls_buf.value,
                 is_minimized=is_min,
                 rect=(rect.left, rect.top, rect.right, rect.bottom),
+                executable_path=exe_path,
             )
         )
         return True
