@@ -6,7 +6,15 @@ import threading
 from pathlib import Path
 from typing import Iterator, Optional
 
-from .models import AgentType, ExecutionLog, ScheduledTask, TargetMode, TaskStatus, now_iso
+from .models import (
+    AgentType,
+    ExecutionLog,
+    ExecutionMode,
+    ScheduledTask,
+    TargetMode,
+    TaskStatus,
+    now_iso,
+)
 
 
 class TaskStorage:
@@ -38,9 +46,12 @@ class TaskStorage:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
                     agent_type TEXT NOT NULL,
+                    execution_mode TEXT NOT NULL DEFAULT 'desktop_ui',
                     target_mode TEXT NOT NULL,
                     window_title_hint TEXT NOT NULL DEFAULT '',
                     conversation_title TEXT NOT NULL DEFAULT '',
+                    cli_session_id TEXT NOT NULL DEFAULT '',
+                    working_dir TEXT NOT NULL DEFAULT '',
                     message TEXT NOT NULL,
                     scheduled_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
@@ -54,18 +65,21 @@ class TaskStorage:
                 )
                 """
             )
-            # Seamless schema migration for existing v0.1 databases
-            existing_cols = {
+            # Seamless schema migration for v0.1 / v0.2 databases
+            task_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
             }
-            if "shutdown_after_complete" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE tasks ADD COLUMN shutdown_after_complete INTEGER NOT NULL DEFAULT 0"
-                )
-            if "shutdown_delay_seconds" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE tasks ADD COLUMN shutdown_delay_seconds INTEGER NOT NULL DEFAULT 60"
-                )
+            migrations_tasks = [
+                ("shutdown_after_complete", "INTEGER NOT NULL DEFAULT 0"),
+                ("shutdown_delay_seconds", "INTEGER NOT NULL DEFAULT 60"),
+                ("execution_mode", "TEXT NOT NULL DEFAULT 'desktop_ui'"),
+                ("cli_session_id", "TEXT NOT NULL DEFAULT ''"),
+                ("working_dir", "TEXT NOT NULL DEFAULT ''"),
+            ]
+            for col_name, col_def in migrations_tasks:
+                if col_name not in task_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS execution_logs (
@@ -73,6 +87,7 @@ class TaskStorage:
                     task_id INTEGER,
                     task_name TEXT NOT NULL,
                     agent_type TEXT NOT NULL,
+                    execution_mode TEXT NOT NULL DEFAULT 'desktop_ui',
                     target_mode TEXT NOT NULL,
                     target_window TEXT NOT NULL DEFAULT '',
                     target_conversation TEXT NOT NULL DEFAULT '',
@@ -86,6 +101,14 @@ class TaskStorage:
                 )
                 """
             )
+            log_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(execution_logs)").fetchall()
+            }
+            if "execution_mode" not in log_cols:
+                conn.execute(
+                    "ALTER TABLE execution_logs ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'desktop_ui'"
+                )
+
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (status, enabled, scheduled_at)"
             )
@@ -96,13 +119,21 @@ class TaskStorage:
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> ScheduledTask:
         keys = row.keys()
+        raw_mode = row["execution_mode"] if "execution_mode" in keys else ExecutionMode.DESKTOP_UI.value
+        try:
+            exec_mode = ExecutionMode(raw_mode)
+        except ValueError:
+            exec_mode = ExecutionMode.DESKTOP_UI
         return ScheduledTask(
             id=row["id"],
             name=row["name"],
             agent_type=AgentType(row["agent_type"]),
+            execution_mode=exec_mode,
             target_mode=TargetMode(row["target_mode"]),
             window_title_hint=row["window_title_hint"],
             conversation_title=row["conversation_title"],
+            cli_session_id=row["cli_session_id"] if "cli_session_id" in keys else "",
+            working_dir=row["working_dir"] if "working_dir" in keys else "",
             message=row["message"],
             scheduled_at=row["scheduled_at"],
             status=TaskStatus(row["status"]),
@@ -121,11 +152,13 @@ class TaskStorage:
 
     @staticmethod
     def _row_to_log(row: sqlite3.Row) -> ExecutionLog:
+        keys = row.keys()
         return ExecutionLog(
             id=row["id"],
             task_id=row["task_id"],
             task_name=row["task_name"],
             agent_type=row["agent_type"],
+            execution_mode=row["execution_mode"] if "execution_mode" in keys else ExecutionMode.DESKTOP_UI.value,
             target_mode=row["target_mode"],
             target_window=row["target_window"],
             target_conversation=row["target_conversation"],
@@ -148,18 +181,21 @@ class TaskStorage:
             cur = conn.execute(
                 """
                 INSERT INTO tasks (
-                    name, agent_type, target_mode, window_title_hint,
-                    conversation_title, message, scheduled_at, status,
-                    enabled, shutdown_after_complete, shutdown_delay_seconds,
+                    name, agent_type, execution_mode, target_mode, window_title_hint,
+                    conversation_title, cli_session_id, working_dir, message, scheduled_at,
+                    status, enabled, shutdown_after_complete, shutdown_delay_seconds,
                     last_error, created_at, updated_at, executed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task.name,
                     task.agent_type.value,
+                    task.execution_mode.value,
                     task.target_mode.value,
                     task.window_title_hint,
                     task.conversation_title,
+                    task.cli_session_id,
+                    task.working_dir,
                     task.message,
                     task.scheduled_at,
                     task.status.value,
@@ -183,18 +219,22 @@ class TaskStorage:
             conn.execute(
                 """
                 UPDATE tasks SET
-                    name = ?, agent_type = ?, target_mode = ?, window_title_hint = ?,
-                    conversation_title = ?, message = ?, scheduled_at = ?, status = ?,
-                    enabled = ?, shutdown_after_complete = ?, shutdown_delay_seconds = ?,
+                    name = ?, agent_type = ?, execution_mode = ?, target_mode = ?,
+                    window_title_hint = ?, conversation_title = ?, cli_session_id = ?,
+                    working_dir = ?, message = ?, scheduled_at = ?, status = ?, enabled = ?,
+                    shutdown_after_complete = ?, shutdown_delay_seconds = ?,
                     last_error = ?, updated_at = ?, executed_at = ?
                 WHERE id = ?
                 """,
                 (
                     task.name,
                     task.agent_type.value,
+                    task.execution_mode.value,
                     task.target_mode.value,
                     task.window_title_hint,
                     task.conversation_title,
+                    task.cli_session_id,
+                    task.working_dir,
                     task.message,
                     task.scheduled_at,
                     task.status.value,
@@ -370,15 +410,16 @@ class TaskStorage:
             cur = conn.execute(
                 """
                 INSERT INTO execution_logs (
-                    task_id, task_name, agent_type, target_mode, target_window,
-                    target_conversation, message_preview, success, dry_run,
-                    error_code, detail, duration_ms, executed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    task_id, task_name, agent_type, execution_mode, target_mode,
+                    target_window, target_conversation, message_preview, success,
+                    dry_run, error_code, detail, duration_ms, executed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     log.task_id,
                     log.task_name,
                     log.agent_type,
+                    log.execution_mode,
                     log.target_mode,
                     log.target_window,
                     log.target_conversation,

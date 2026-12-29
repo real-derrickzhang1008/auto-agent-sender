@@ -1,3 +1,3 @@
-"""Local Windows pure desktop UI scheduled sender for Antigravity and Codex."""
+"""Local Windows pure desktop UI and official CLI scheduled sender for Antigravity and Codex."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"

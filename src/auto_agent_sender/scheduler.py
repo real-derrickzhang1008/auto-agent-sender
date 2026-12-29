@@ -7,18 +7,27 @@ from typing import Callable, Optional
 
 from .adapters import get_adapter
 from .adapters.base import BaseAgentAdapter
-from .models import AgentType, ExecutionLog, ScheduledTask, SendResult, now_iso
+from .cli_engine import BaseCLIRunner, get_cli_runner
+from .models import (
+    AgentType,
+    ExecutionLog,
+    ExecutionMode,
+    ScheduledTask,
+    SendResult,
+    now_iso,
+)
 from .storage import TaskStorage
 from .win32_utils import schedule_system_shutdown
 
 
 class TaskScheduler:
-    """Background single-shot scheduler with serialized UI execution and strict logging."""
+    """Background single-shot scheduler with serialized execution and strict logging."""
 
     def __init__(
         self,
         storage: TaskStorage,
         adapter_resolver: Callable[[AgentType], BaseAgentAdapter] = get_adapter,
+        cli_runner_resolver: Callable[[AgentType], BaseCLIRunner] = get_cli_runner,
         shutdown_handler: Callable[[int, str], tuple[bool, str]] = schedule_system_shutdown,
         on_task_finished: Optional[Callable[[ScheduledTask, ExecutionLog, SendResult], None]] = None,
         on_state_changed: Optional[Callable[[], None]] = None,
@@ -26,6 +35,7 @@ class TaskScheduler:
     ) -> None:
         self.storage = storage
         self._adapter_resolver = adapter_resolver
+        self._cli_runner_resolver = cli_runner_resolver
         self._shutdown_handler = shutdown_handler
         self._on_task_finished = on_task_finished
         self._on_state_changed = on_state_changed
@@ -91,11 +101,15 @@ class TaskScheduler:
         return results
 
     def run_task_now(self, task: ScheduledTask, dry_run: bool = False) -> tuple[SendResult, ExecutionLog]:
-        """Run a task immediately (either full send or non-destructive dry-run)."""
+        """Run a task immediately via its configured mode (Desktop UI or official CLI)."""
         with self._exec_lock:
-            adapter = self._adapter_resolver(task.agent_type)
             try:
-                result = adapter.execute_send(task, dry_run=dry_run)
+                if task.execution_mode == ExecutionMode.CLI:
+                    runner = self._cli_runner_resolver(task.agent_type)
+                    result = runner.execute_send(task, dry_run=dry_run)
+                else:
+                    adapter = self._adapter_resolver(task.agent_type)
+                    result = adapter.execute_send(task, dry_run=dry_run)
             except Exception as exc:
                 result = SendResult(
                     success=False,
@@ -127,9 +141,10 @@ class TaskScheduler:
                 task_id=task.id,
                 task_name=task.name,
                 agent_type=task.agent_type.value,
+                execution_mode=task.execution_mode.value,
                 target_mode=task.target_mode.value,
                 target_window=result.matched_window or task.window_title_hint,
-                target_conversation=result.matched_conversation or task.conversation_title,
+                target_conversation=result.matched_conversation or task.conversation_title or task.cli_session_id,
                 message_preview=preview,
                 success=result.success,
                 dry_run=dry_run,
@@ -158,6 +173,5 @@ class TaskScheduler:
 
     def _execute_claimed_task(self, task: ScheduledTask) -> SendResult:
         result, _ = self.run_task_now(task, dry_run=False)
-        # Brief pause between back-to-back scheduled messages to avoid UI race conditions
         time.sleep(0.3)
         return result

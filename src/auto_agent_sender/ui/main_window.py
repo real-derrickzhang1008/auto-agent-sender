@@ -28,7 +28,16 @@ from PyQt6.QtWidgets import (
 )
 
 from ..adapters import get_adapter
-from ..models import AgentType, ExecutionLog, ScheduledTask, SendResult, TaskStatus, WindowInfo
+from ..cli_engine import get_cli_runner
+from ..models import (
+    AgentType,
+    ExecutionLog,
+    ExecutionMode,
+    ScheduledTask,
+    SendResult,
+    TaskStatus,
+    WindowInfo,
+)
 from ..scheduler import TaskScheduler
 from ..storage import TaskStorage
 from ..win32_utils import cancel_system_shutdown, is_workstation_locked
@@ -164,7 +173,7 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(2)
         lbl_title = QLabel("Auto Agent Sender")
         lbl_title.setObjectName("AppTitle")
-        lbl_sub = QLabel("纯桌面 UI 模拟 · 支持 Antigravity / Codex · 零账号接口接触 · 锁屏自动中止防误发")
+        lbl_sub = QLabel("支持桌面 UI 模拟 & 官方 CLI 请求 · 覆盖 Antigravity / Codex · 零封号风险")
         lbl_sub.setObjectName("AppSubtitle")
         title_col.addWidget(lbl_title)
         title_col.addWidget(lbl_sub)
@@ -242,9 +251,9 @@ class MainWindow(QMainWindow):
         layout.addLayout(bar)
 
         # Tasks table
-        self.tasks_table = QTableWidget(0, 8)
+        self.tasks_table = QTableWidget(0, 9)
         self.tasks_table.setHorizontalHeaderLabels(
-            ["状态", "任务名称", "目标 Agent", "目标会话", "计划执行时间", "完成后动作", "消息摘要", "最近备注 / 错误"]
+            ["状态", "执行方式", "任务名称", "目标 Agent", "目标会话", "计划执行时间", "完成后动作", "消息摘要", "最近备注 / 错误"]
         )
         self.tasks_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tasks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -254,15 +263,16 @@ class MainWindow(QMainWindow):
         self.tasks_table.doubleClicked.connect(self._edit_selected_task)
         hdr = self.tasks_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
-        self.tasks_table.setColumnWidth(1, 165)
-        self.tasks_table.setColumnWidth(3, 195)
+        hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        self.tasks_table.setColumnWidth(2, 165)
+        self.tasks_table.setColumnWidth(4, 195)
         layout.addWidget(self.tasks_table, 1)
 
         return tab
@@ -288,21 +298,21 @@ class MainWindow(QMainWindow):
         bar.addWidget(btn_clear)
         layout.addLayout(bar)
 
-        self.logs_table = QTableWidget(0, 9)
+        self.logs_table = QTableWidget(0, 10)
         self.logs_table.setHorizontalHeaderLabels(
-            ["执行时间", "类型", "结果", "任务名称", "Agent", "匹配窗口", "目标对话", "错误码", "详情 / 耗时"]
+            ["执行时间", "方式", "类型", "结果", "任务名称", "Agent", "匹配目标", "目标对话", "错误码", "详情 / 耗时"]
         )
         self.logs_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.logs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.logs_table.setAlternatingRowColors(True)
         self.logs_table.verticalHeader().setVisible(False)
         hdr = self.logs_table.horizontalHeader()
-        for col in (0, 1, 2, 4, 7):
+        for col in (0, 1, 2, 3, 5, 8):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.logs_table, 1)
 
         return tab
@@ -324,6 +334,10 @@ class MainWindow(QMainWindow):
         self.btn_diag_scan.setObjectName("PrimaryButton")
         self.btn_diag_scan.clicked.connect(self._diag_scan_windows)
         bar.addWidget(self.btn_diag_scan)
+
+        self.btn_diag_cli = QPushButton("检测官方 CLI 与历史记录")
+        self.btn_diag_cli.clicked.connect(self._diag_check_cli)
+        bar.addWidget(self.btn_diag_cli)
 
         self.btn_diag_lock = QPushButton("检测当前锁屏状态")
         self.btn_diag_lock.clicked.connect(self._diag_check_lock)
@@ -444,6 +458,12 @@ class MainWindow(QMainWindow):
                 f"已执行于 {task.executed_at.replace('T', ' ')}" if task.executed_at else ""
             )
 
+            mode_item = QTableWidgetItem(task.execution_mode.short_label)
+            mode_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            mode_item.setForeground(
+                QColor("#047857") if task.execution_mode == ExecutionMode.CLI else QColor("#1D4ED8")
+            )
+
             post_action_item = QTableWidgetItem(task.post_action_summary())
             post_action_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if task.shutdown_after_complete:
@@ -451,6 +471,7 @@ class MainWindow(QMainWindow):
 
             values = [
                 st_item,
+                mode_item,
                 QTableWidgetItem(task.name),
                 QTableWidgetItem(task.agent_type.display_name),
                 QTableWidgetItem(task.target_summary()),
@@ -473,9 +494,17 @@ class MainWindow(QMainWindow):
             kind_item = QTableWidgetItem("演练" if log.dry_run else "发送")
             kind_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
+            mode_text = "CLI" if log.execution_mode == ExecutionMode.CLI.value else "桌面 UI"
+            mode_item = QTableWidgetItem(mode_text)
+            mode_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            mode_item.setForeground(
+                QColor("#047857") if log.execution_mode == ExecutionMode.CLI.value else QColor("#1D4ED8")
+            )
+
             detail_text = f"{log.detail} ({log.duration_ms} ms)"
             values = [
                 QTableWidgetItem(log.executed_at.replace("T", " ")),
+                mode_item,
                 kind_item,
                 res_item,
                 QTableWidgetItem(log.task_name),
@@ -676,6 +705,19 @@ class MainWindow(QMainWindow):
 
     def _on_diag_report_ready(self, report: str) -> None:
         self.diag_output.setPlainText(report)
+
+    def _diag_check_cli(self) -> None:
+        agent: AgentType = self.diag_agent_combo.currentData()
+        self.diag_output.setPlainText(f"正在检测 {agent.display_name} 官方 CLI 与历史会话...")
+
+        def _worker() -> None:
+            try:
+                report = get_cli_runner(agent).diagnose_cli()
+                self._signals.diag_report_ready.emit(report)
+            except Exception as exc:
+                self._signals.diag_report_ready.emit(f"检测 CLI 失败：{exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _diag_check_lock(self) -> None:
         locked, reason = is_workstation_locked()

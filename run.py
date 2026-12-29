@@ -43,6 +43,7 @@ def _run_self_test(out_file: str = "") -> int:
     import tempfile
     import uiautomation as auto
     from auto_agent_sender.adapters import list_adapters
+    from auto_agent_sender.cli_engine import list_cli_runners
     from auto_agent_sender.win32_utils import is_workstation_locked
 
     locked, _ = is_workstation_locked()
@@ -52,6 +53,9 @@ def _run_self_test(out_file: str = "") -> int:
     for a in adapters:
         wins = a.discover_windows()
         win_summary[a.agent_type.value] = len(wins)
+    cli_summary: dict[str, bool] = {}
+    for r in list_cli_runners():
+        cli_summary[r.agent_type.value] = bool(r.find_executable())
     with auto.UIAutomationInitializerInThread():
         root = auto.GetRootControl()
         root_ok = root is not None
@@ -60,7 +64,8 @@ def _run_self_test(out_file: str = "") -> int:
         _ = st.list_tasks()
     report = (
         f"SELF_TEST_OK version={__version__} frozen={getattr(sys, 'frozen', False)} "
-        f"locked={locked} uia_root={root_ok} adapters={adapter_names} windows={win_summary}"
+        f"locked={locked} uia_root={root_ok} adapters={adapter_names} "
+        f"windows={win_summary} clis={cli_summary}"
     )
     if out_file:
         Path(out_file).write_text(report, encoding="utf-8")

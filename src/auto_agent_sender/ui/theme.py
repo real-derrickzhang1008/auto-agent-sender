@@ -198,6 +198,109 @@ QFrame#ShutdownCardActive {
     border-radius: 8px;
 }
 
+QWidget#BrowserTabStrip {
+    background-color: #E2E8F0;
+    border-bottom: 1px solid #CBD5E1;
+}
+
+QPushButton#BrowserTabUIInactive, QPushButton#BrowserTabCLIInactive {
+    background-color: #E2E8F0;
+    color: #475569;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    padding: 9px 20px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QPushButton#BrowserTabUIInactive:hover, QPushButton#BrowserTabCLIInactive:hover {
+    background-color: #F1F5F9;
+    color: #0F172A;
+}
+
+QPushButton#BrowserTabUIActive {
+    background-color: #FFFFFF;
+    color: #1D4ED8;
+    border: 1px solid #CBD5E1;
+    border-top: 3px solid #2563EB;
+    border-bottom: 1px solid #FFFFFF;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    padding: 9px 20px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QPushButton#BrowserTabCLIActive {
+    background-color: #FFFFFF;
+    color: #047857;
+    border: 1px solid #CBD5E1;
+    border-top: 3px solid #059669;
+    border-bottom: 1px solid #FFFFFF;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    padding: 9px 20px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QFrame#BrowserPageHost {
+    background-color: #FFFFFF;
+}
+
+QFrame#DialogFooter {
+    background-color: #F8FAFC;
+    border-top: 1px solid #E2E8F0;
+}
+
+QFrame#ModeBannerUI {
+    background-color: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-left: 4px solid #2563EB;
+    border-radius: 6px;
+}
+
+QFrame#ModeBannerCLI {
+    background-color: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    border-left: 4px solid #059669;
+    border-radius: 6px;
+}
+
+QPushButton#CLIPrimaryButton {
+    background-color: #059669;
+    color: #FFFFFF;
+    border: 1px solid #059669;
+    font-weight: 600;
+}
+
+QPushButton#CLIPrimaryButton:hover {
+    background-color: #047857;
+    border-color: #047857;
+}
+
+QLabel#CLIStatusReady {
+    background-color: #ECFDF5;
+    color: #047857;
+    border: 1px solid #A7F3D0;
+    border-radius: 10px;
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QLabel#CLIStatusMissing {
+    background-color: #FEF2F2;
+    color: #DC2626;
+    border: 1px solid #FECACA;
+    border-radius: 10px;
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
 QCheckBox {
     spacing: 9px;
     font-weight: 600;
