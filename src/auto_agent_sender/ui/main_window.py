@@ -244,7 +244,7 @@ class MainWindow(QMainWindow):
         # Tasks table
         self.tasks_table = QTableWidget(0, 8)
         self.tasks_table.setHorizontalHeaderLabels(
-            ["状态", "任务名称", "目标 Agent", "目标会话 / 窗口", "计划执行时间", "完成后动作", "消息摘要", "最近备注 / 错误"]
+            ["状态", "任务名称", "目标 Agent", "目标会话", "计划执行时间", "完成后动作", "消息摘要", "最近备注 / 错误"]
         )
         self.tasks_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tasks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)

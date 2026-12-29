@@ -24,7 +24,7 @@ from auto_agent_sender import __version__  # noqa: E402
 from auto_agent_sender.scheduler import TaskScheduler  # noqa: E402
 from auto_agent_sender.storage import TaskStorage  # noqa: E402
 from auto_agent_sender.ui.main_window import MainWindow  # noqa: E402
-from auto_agent_sender.ui.theme import APP_STYLESHEET, build_app_icon, build_light_palette  # noqa: E402
+from auto_agent_sender.ui.theme import build_app_icon, build_light_palette, get_app_stylesheet  # noqa: E402
 
 _MUTEX_NAME = "Global\\AutoAgentSenderSingleInstanceMutex"
 _ERROR_ALREADY_EXISTS = 183
@@ -80,7 +80,7 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
     app.setPalette(build_light_palette())
-    app.setStyleSheet(APP_STYLESHEET)
+    app.setStyleSheet(get_app_stylesheet())
     app.setWindowIcon(build_app_icon())
 
     mutex_handle = _acquire_single_instance_mutex()

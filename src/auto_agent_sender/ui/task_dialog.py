@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,7 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..adapters import get_adapter
-from ..models import AgentType, ScheduledTask, TargetMode, TaskStatus, WindowInfo
+from ..models import AgentType, ScheduledTask, TargetMode, TaskStatus
 from ..storage import TaskStorage
 
 
@@ -122,8 +123,7 @@ def confirm_shutdown_settings(
 
 
 class _ScanSignals(QObject):
-    windows_ready = pyqtSignal(list, str)
-    conversations_ready = pyqtSignal(list, str)
+    conversations_ready = pyqtSignal(list, int, str)
 
 
 class TaskDialog(QDialog):
@@ -138,9 +138,7 @@ class TaskDialog(QDialog):
         super().__init__(parent)
         self._editing_task = task
         self._storage = storage
-        self._windows_cache: list[WindowInfo] = []
         self._signals = _ScanSignals()
-        self._signals.windows_ready.connect(self._on_windows_ready)
         self._signals.conversations_ready.connect(self._on_conversations_ready)
 
         self.setWindowTitle("编辑定时任务" if task else "新建定时任务")
@@ -151,8 +149,8 @@ class TaskDialog(QDialog):
         else:
             default_dt = datetime.now() + timedelta(minutes=5)
             self.dt_edit.setDateTime(QDateTime(default_dt))
-        self._update_shutdown_fields()
-        self._scan_windows_async()
+        self._update_option_cards()
+        self._scan_conversations_async(silent_if_no_window=True)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -160,7 +158,8 @@ class TaskDialog(QDialog):
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setSpacing(10)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(12)
 
         # Task name
         self.name_edit = QLineEdit()
@@ -174,19 +173,9 @@ class TaskDialog(QDialog):
         self.agent_combo.currentIndexChanged.connect(self._on_agent_changed)
         form.addRow("目标 Agent：", self.agent_combo)
 
-        # Window selector + scan button
-        win_row = QHBoxLayout()
-        self.window_combo = QComboBox()
-        self.window_combo.setEditable(True)
-        self.window_combo.lineEdit().setPlaceholderText("留空自动匹配唯一窗口，或刷新选择 / 输入窗口标题关键词")
-        self.btn_refresh_win = QPushButton("刷新窗口")
-        self.btn_refresh_win.clicked.connect(self._scan_windows_async)
-        win_row.addWidget(self.window_combo, 1)
-        win_row.addWidget(self.btn_refresh_win)
-        form.addRow("目标窗口：", win_row)
-
-        # Session mode radio buttons
+        # Session mode radio buttons (high-contrast indicators)
         mode_row = QHBoxLayout()
+        mode_row.setSpacing(20)
         self.radio_specific = QRadioButton("发送到指定对话")
         self.radio_new = QRadioButton("新建对话")
         self.radio_specific.setChecked(True)
@@ -199,18 +188,18 @@ class TaskDialog(QDialog):
         mode_row.addStretch()
         form.addRow("会话模式：", mode_row)
 
-        # Conversation selector + scan button
+        # Conversation selector + scan button (auto-discovers open agent windows internally)
         conv_row = QHBoxLayout()
         self.conv_combo = QComboBox()
         self.conv_combo.setEditable(True)
-        self.conv_combo.lineEdit().setPlaceholderText("点击右侧扫描侧边栏对话，或手动输入目标对话标题")
+        self.conv_combo.lineEdit().setPlaceholderText("点击右侧扫描对话列表，或手动输入目标对话标题")
         self.btn_scan_conv = QPushButton("扫描对话列表")
-        self.btn_scan_conv.clicked.connect(self._scan_conversations_async)
+        self.btn_scan_conv.clicked.connect(lambda: self._scan_conversations_async(silent_if_no_window=False))
         conv_row.addWidget(self.conv_combo, 1)
         conv_row.addWidget(self.btn_scan_conv)
         form.addRow("目标对话：", conv_row)
 
-        self.scan_hint_label = QLabel("提示：请确保目标客户端已打开且左侧对话栏处于展开状态。")
+        self.scan_hint_label = QLabel("提示：程序会自动匹配当前打开的客户端窗口，请保持左侧对话栏展开。")
         self.scan_hint_label.setStyleSheet("color: #64748B; font-size: 12px;")
         form.addRow("", self.scan_hint_label)
 
@@ -233,40 +222,61 @@ class TaskDialog(QDialog):
 
         # Message text
         self.msg_edit = QPlainTextEdit()
-        self.msg_edit.setMinimumHeight(120)
+        self.msg_edit.setMinimumHeight(110)
+        self.msg_edit.setMaximumHeight(140)
         self.msg_edit.setPlaceholderText(
             "请输入要发送给 Agent 的文字内容（支持中文与多行换行，发送时自动备份并恢复系统剪贴板）"
         )
         form.addRow("发送内容：", self.msg_edit)
 
-        # Enabled toggle
+        # Prominent Option Card 1: Enable task
+        self.enable_card = QFrame()
+        self.enable_card.setObjectName("OptionCardActive")
+        self.enable_card.setMinimumHeight(42)
+        en_lay = QHBoxLayout(self.enable_card)
+        en_lay.setContentsMargins(12, 8, 12, 8)
         self.enabled_check = QCheckBox("启用此定时任务（到点自动执行一次）")
         self.enabled_check.setChecked(True)
-        form.addRow("", self.enabled_check)
+        self.enabled_check.toggled.connect(self._update_option_cards)
+        en_lay.addWidget(self.enabled_check)
+        en_lay.addStretch()
+        form.addRow("任务状态：", self.enable_card)
 
-        # Auto-shutdown after complete option
+        # Prominent Option Card 2: Auto-shutdown after complete + visible spinbox arrows
+        self.shutdown_card = QFrame()
+        self.shutdown_card.setObjectName("ShutdownCard")
+        sd_vbox = QVBoxLayout(self.shutdown_card)
+        sd_vbox.setContentsMargins(12, 10, 12, 10)
+        sd_vbox.setSpacing(6)
+
         shutdown_row = QHBoxLayout()
         self.shutdown_check = QCheckBox("任务完成后自动关机")
-        self.shutdown_check.toggled.connect(self._update_shutdown_fields)
+        self.shutdown_check.setObjectName("ShutdownCheckBox")
+        self.shutdown_check.toggled.connect(self._update_option_cards)
         self.lbl_shutdown_delay = QLabel("延迟倒计时：")
+        self.lbl_shutdown_delay.setStyleSheet("font-weight: 500;")
         self.shutdown_delay_spin = QSpinBox()
         self.shutdown_delay_spin.setRange(10, 86400)
         self.shutdown_delay_spin.setValue(60)
+        self.shutdown_delay_spin.setSingleStep(10)
         self.shutdown_delay_spin.setSuffix(" 秒")
+        self.shutdown_delay_spin.setMinimumWidth(116)
+        self.shutdown_delay_spin.setMinimumHeight(34)
         self.shutdown_delay_spin.setToolTip("发送成功后等待多少秒执行 Windows 关机（倒计时期间可随时一键取消）")
         shutdown_row.addWidget(self.shutdown_check)
-        shutdown_row.addSpacing(12)
+        shutdown_row.addSpacing(14)
         shutdown_row.addWidget(self.lbl_shutdown_delay)
         shutdown_row.addWidget(self.shutdown_delay_spin)
         shutdown_row.addStretch()
-        form.addRow("完成后动作：", shutdown_row)
+        sd_vbox.addLayout(shutdown_row)
 
         self.shutdown_hint_label = QLabel(
             "注意：开启后保存时将弹窗确认；若后续存在其他待执行任务还将触发二次确认。发送失败或定位演练不会关机。"
         )
         self.shutdown_hint_label.setWordWrap(True)
         self.shutdown_hint_label.setStyleSheet("color: #B45309; font-size: 12px;")
-        form.addRow("", self.shutdown_hint_label)
+        sd_vbox.addWidget(self.shutdown_hint_label)
+        form.addRow("完成后动作：", self.shutdown_card)
 
         root.addLayout(form)
 
@@ -298,27 +308,35 @@ class TaskDialog(QDialog):
         return self.agent_combo.currentData()
 
     def _on_agent_changed(self) -> None:
-        self.window_combo.clear()
         self.conv_combo.clear()
-        self._scan_windows_async()
+        self._scan_conversations_async(silent_if_no_window=True)
 
     def _update_mode_fields(self) -> None:
         is_specific = self.radio_specific.isChecked()
         self.conv_combo.setEnabled(is_specific)
         self.btn_scan_conv.setEnabled(is_specific)
 
-    def _update_shutdown_fields(self) -> None:
-        checked = self.shutdown_check.isChecked()
-        self.lbl_shutdown_delay.setEnabled(checked)
-        self.shutdown_delay_spin.setEnabled(checked)
-        self.shutdown_hint_label.setVisible(checked)
+    def _repolish(self, widget: QWidget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _update_option_cards(self) -> None:
+        en = self.enabled_check.isChecked()
+        self.enable_card.setObjectName("OptionCardActive" if en else "OptionCard")
+        self._repolish(self.enable_card)
+
+        sd = self.shutdown_check.isChecked()
+        self.shutdown_card.setObjectName("ShutdownCardActive" if sd else "ShutdownCard")
+        self._repolish(self.shutdown_card)
+        self.lbl_shutdown_delay.setEnabled(sd)
+        self.shutdown_delay_spin.setEnabled(sd)
+        self.shutdown_hint_label.setVisible(sd)
 
     def _populate_from_task(self, task: ScheduledTask) -> None:
         self.name_edit.setText(task.name)
         idx = self.agent_combo.findData(task.agent_type)
         if idx >= 0:
             self.agent_combo.setCurrentIndex(idx)
-        self.window_combo.setEditText(task.window_title_hint)
         if task.target_mode == TargetMode.NEW_CONVERSATION:
             self.radio_new.setChecked(True)
         else:
@@ -334,87 +352,39 @@ class TaskDialog(QDialog):
         self.shutdown_check.setChecked(task.shutdown_after_complete)
         self.shutdown_delay_spin.setValue(max(10, int(task.shutdown_delay_seconds)))
         self._update_mode_fields()
-        self._update_shutdown_fields()
+        self._update_option_cards()
 
-    def _scan_windows_async(self) -> None:
+    def _scan_conversations_async(self, silent_if_no_window: bool = False) -> None:
         agent = self._current_agent()
-        self.btn_refresh_win.setEnabled(False)
-        self.scan_hint_label.setText(f"正在扫描运行中的 {agent.display_name} 窗口...")
+        self.btn_scan_conv.setEnabled(False)
+        self.scan_hint_label.setText(f"正在自动检测 {agent.display_name} 客户端并扫描侧边栏对话列表...")
 
         def _worker() -> None:
             try:
                 adapter = get_adapter(agent)
                 wins = adapter.discover_windows()
-                self._signals.windows_ready.emit(wins, "")
+                if not wins:
+                    self._signals.conversations_ready.emit(
+                        [],
+                        0,
+                        "" if silent_if_no_window else "NO_WINDOW",
+                    )
+                    return
+                seen: set[str] = set()
+                merged = []
+                for w in wins:
+                    for item in adapter.scan_conversations(w.hwnd):
+                        if item.title not in seen:
+                            seen.add(item.title)
+                            merged.append(item)
+                self._signals.conversations_ready.emit(merged, len(wins), "")
             except Exception as exc:
-                self._signals.windows_ready.emit([], str(exc))
+                self._signals.conversations_ready.emit([], 0, str(exc))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_windows_ready(self, wins: list[WindowInfo], error: str) -> None:
-        self.btn_refresh_win.setEnabled(True)
-        self._windows_cache = wins
-        prev_text = self.window_combo.currentText().strip()
-        self.window_combo.blockSignals(True)
-        self.window_combo.clear()
-        self.window_combo.addItem("", None)
-        for w in wins:
-            self.window_combo.addItem(w.title, w.hwnd)
-        if prev_text:
-            self.window_combo.setEditText(prev_text)
-        elif len(wins) == 1:
-            self.window_combo.setCurrentIndex(1)
-        self.window_combo.blockSignals(False)
-
-        if error:
-            self.scan_hint_label.setText(f"扫描窗口失败：{error}")
-        elif wins:
-            self.scan_hint_label.setText(f"已检测到 {len(wins)} 个 {self._current_agent().display_name} 窗口。")
-        else:
-            self.scan_hint_label.setText(
-                f"当前未检测到运行中的 {self._current_agent().display_name} 桌面窗口（可先保存任务，发送前打开即可）。"
-            )
-
-    def _resolve_selected_hwnd(self) -> Optional[int]:
-        data = self.window_combo.currentData()
-        if isinstance(data, int) and data > 0:
-            return data
-        text = self.window_combo.currentText().strip().lower()
-        if text:
-            for w in self._windows_cache:
-                if text in w.title.lower():
-                    return w.hwnd
-        if len(self._windows_cache) == 1:
-            return self._windows_cache[0].hwnd
-        return None
-
-    def _scan_conversations_async(self) -> None:
-        agent = self._current_agent()
-        hwnd = self._resolve_selected_hwnd()
-        if hwnd is None:
-            QMessageBox.information(
-                self,
-                "未找到目标窗口",
-                f"未检测到可用的 {agent.display_name} 桌面窗口。\n"
-                "请先打开对应桌面客户端，点击「刷新窗口」后再扫描对话列表，或者直接手动填写对话标题。",
-            )
-            return
-
-        self.btn_scan_conv.setEnabled(False)
-        self.scan_hint_label.setText("正在通过 Windows UI Automation 扫描侧边栏对话列表...")
-
-        def _worker() -> None:
-            try:
-                adapter = get_adapter(agent)
-                items = adapter.scan_conversations(hwnd)
-                self._signals.conversations_ready.emit(items, "")
-            except Exception as exc:
-                self._signals.conversations_ready.emit([], str(exc))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_conversations_ready(self, items: list, error: str) -> None:
-        self.btn_scan_conv.setEnabled(True)
+    def _on_conversations_ready(self, items: list, win_count: int, error: str) -> None:
+        self.btn_scan_conv.setEnabled(self.radio_specific.isChecked())
         prev_text = self.conv_combo.currentText().strip()
         self.conv_combo.clear()
         for item in items:
@@ -422,13 +392,30 @@ class TaskDialog(QDialog):
         if prev_text:
             self.conv_combo.setEditText(prev_text)
 
-        if error:
+        agent_name = self._current_agent().display_name
+        if error == "NO_WINDOW":
+            self.scan_hint_label.setText(
+                f"未检测到运行中的 {agent_name} 桌面客户端窗口，请先打开客户端后再扫描，或手动填写对话标题。"
+            )
+            QMessageBox.information(
+                self,
+                "未检测到客户端窗口",
+                f"当前未检测到运行中的 {agent_name} 桌面客户端窗口。\n"
+                "请先打开对应桌面客户端后再点击「扫描对话列表」，也可以直接手动输入目标对话标题并保存。",
+            )
+        elif error:
             self.scan_hint_label.setText(f"扫描对话失败：{error}")
+        elif win_count == 0:
+            self.scan_hint_label.setText(
+                f"当前未检测到运行中的 {agent_name} 桌面窗口（可先手动填写并保存，发送前打开即可）。"
+            )
         elif items:
-            self.scan_hint_label.setText(f"已扫描到 {len(items)} 个侧边栏可见对话，可直接下拉选择或手动修改。")
+            self.scan_hint_label.setText(
+                f"已自动检测到 {win_count} 个 {agent_name} 窗口并扫描到 {len(items)} 个可见对话，可直接下拉选择或手动修改。"
+            )
         else:
             self.scan_hint_label.setText(
-                "未扫描到可见对话。请确认目标客户端未最小化且左侧会话栏已展开，也可直接手动输入对话标题。"
+                f"已检测到 {agent_name} 窗口，但未扫描到可见对话。请确认客户端未最小化且左侧会话栏已展开。"
             )
 
     def _on_accept(self) -> None:
@@ -464,7 +451,6 @@ class TaskDialog(QDialog):
     def build_task(self) -> ScheduledTask:
         agent = self._current_agent()
         mode = TargetMode.SPECIFIC_CONVERSATION if self.radio_specific.isChecked() else TargetMode.NEW_CONVERSATION
-        window_hint = self.window_combo.currentText().strip()
         conv_title = self.conv_combo.currentText().strip() if mode == TargetMode.SPECIFIC_CONVERSATION else ""
         message = self.msg_edit.toPlainText().strip()
         scheduled_dt = self.dt_edit.dateTime().toPyDateTime().replace(microsecond=0)
@@ -485,7 +471,7 @@ class TaskDialog(QDialog):
                 name=name,
                 agent_type=agent,
                 target_mode=mode,
-                window_title_hint=window_hint,
+                window_title_hint="",
                 conversation_title=conv_title,
                 message=message,
                 scheduled_at=scheduled_iso,
@@ -502,7 +488,7 @@ class TaskDialog(QDialog):
             name=name,
             agent_type=agent,
             target_mode=mode,
-            window_title_hint=window_hint,
+            window_title_hint="",
             conversation_title=conv_title,
             message=message,
             scheduled_at=scheduled_iso,

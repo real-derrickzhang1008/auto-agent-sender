@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
+from pathlib import Path
+import tempfile
+
+from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
 
 
 def build_light_palette() -> QPalette:
@@ -43,7 +46,82 @@ def build_light_palette() -> QPalette:
     return palette
 
 
-APP_STYLESHEET = """
+def _save_checkmark_png(path: Path) -> None:
+    size = 32
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor("#FFFFFF"), 4.2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawLine(QPointF(7.0, 16.5), QPointF(13.5, 23.0))
+    p.drawLine(QPointF(13.5, 23.0), QPointF(25.5, 9.5))
+    p.end()
+    pm.save(str(path), "PNG")
+
+
+def _save_radio_dot_png(path: Path) -> None:
+    size = 32
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#FFFFFF"))
+    p.drawEllipse(QPointF(16.0, 16.0), 6.5, 6.5)
+    p.end()
+    pm.save(str(path), "PNG")
+
+
+def _save_arrow_png(path: Path, direction: str, color_hex: str) -> None:
+    size = 24
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color_hex))
+    if direction == "up":
+        poly = QPolygonF([QPointF(12.0, 6.0), QPointF(20.0, 17.0), QPointF(4.0, 17.0)])
+    else:
+        poly = QPolygonF([QPointF(4.0, 7.0), QPointF(20.0, 7.0), QPointF(12.0, 18.0)])
+    p.drawPolygon(poly)
+    p.end()
+    pm.save(str(path), "PNG")
+
+
+def _ensure_ui_icon_urls() -> dict[str, str]:
+    """Render crisp HiDPI control indicator icons into a local temp folder for QSS url()."""
+    icon_dir = Path(tempfile.gettempdir()) / "auto_agent_sender_ui_v2"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+
+    check_path = icon_dir / "check_white.png"
+    radio_path = icon_dir / "radio_dot.png"
+    up_path = icon_dir / "arrow_up.png"
+    down_path = icon_dir / "arrow_down.png"
+    up_dis_path = icon_dir / "arrow_up_disabled.png"
+    down_dis_path = icon_dir / "arrow_down_disabled.png"
+
+    _save_checkmark_png(check_path)
+    _save_radio_dot_png(radio_path)
+    _save_arrow_png(up_path, "up", "#334155")
+    _save_arrow_png(down_path, "down", "#334155")
+    _save_arrow_png(up_dis_path, "up", "#94A3B8")
+    _save_arrow_png(down_dis_path, "down", "#94A3B8")
+
+    return {
+        "check_white": check_path.as_posix(),
+        "radio_dot": radio_path.as_posix(),
+        "arrow_up": up_path.as_posix(),
+        "arrow_down": down_path.as_posix(),
+        "arrow_up_disabled": up_dis_path.as_posix(),
+        "arrow_down_disabled": down_dis_path.as_posix(),
+    }
+
+
+_BASE_STYLESHEET_TEMPLATE = """
 QWidget {
     color: #0F172A;
     font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
@@ -94,6 +172,91 @@ QLabel#StatusBadgePaused {
     padding: 3px 10px;
     font-weight: 600;
     font-size: 12px;
+}
+
+QFrame#OptionCard {
+    background-color: #FFFFFF;
+    border: 1.5px solid #CBD5E1;
+    border-radius: 8px;
+}
+
+QFrame#OptionCardActive {
+    background-color: #EFF6FF;
+    border: 1.5px solid #3B82F6;
+    border-radius: 8px;
+}
+
+QFrame#ShutdownCard {
+    background-color: #FFFFFF;
+    border: 1.5px solid #CBD5E1;
+    border-radius: 8px;
+}
+
+QFrame#ShutdownCardActive {
+    background-color: #FFFBEB;
+    border: 1.5px solid #F59E0B;
+    border-radius: 8px;
+}
+
+QCheckBox {
+    spacing: 9px;
+    font-weight: 600;
+    color: #0F172A;
+}
+
+QCheckBox::indicator {
+    width: 19px;
+    height: 19px;
+    border-radius: 5px;
+    border: 2px solid #475569;
+    background-color: #FFFFFF;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #2563EB;
+    background-color: #EFF6FF;
+}
+
+QCheckBox::indicator:checked {
+    border-color: #2563EB;
+    background-color: #2563EB;
+    image: url(__CHECK_WHITE__);
+}
+
+QCheckBox#ShutdownCheckBox::indicator:hover {
+    border-color: #D97706;
+    background-color: #FEF3C7;
+}
+
+QCheckBox#ShutdownCheckBox::indicator:checked {
+    border-color: #D97706;
+    background-color: #D97706;
+    image: url(__CHECK_WHITE__);
+}
+
+QRadioButton {
+    spacing: 8px;
+    font-weight: 500;
+    color: #0F172A;
+}
+
+QRadioButton::indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 10px;
+    border: 2px solid #475569;
+    background-color: #FFFFFF;
+}
+
+QRadioButton::indicator:hover {
+    border-color: #2563EB;
+    background-color: #EFF6FF;
+}
+
+QRadioButton::indicator:checked {
+    border-color: #2563EB;
+    background-color: #2563EB;
+    image: url(__RADIO_DOT__);
 }
 
 QTabWidget::pane {
@@ -214,6 +377,88 @@ QLineEdit:focus, QComboBox:focus, QDateTimeEdit:focus, QSpinBox:focus, QPlainTex
     border-color: #2563EB;
 }
 
+QSpinBox {
+    padding-right: 26px;
+}
+
+QSpinBox:disabled {
+    background-color: #F1F5F9;
+    color: #94A3B8;
+    border-color: #E2E8F0;
+}
+
+QSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 24px;
+    border-left: 1px solid #CBD5E1;
+    border-bottom: 1px solid #CBD5E1;
+    border-top-right-radius: 6px;
+    background-color: #F8FAFC;
+}
+
+QSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 24px;
+    border-left: 1px solid #CBD5E1;
+    border-bottom-right-radius: 6px;
+    background-color: #F8FAFC;
+}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+    background-color: #E2E8F0;
+}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {
+    background-color: #CBD5E1;
+}
+
+QSpinBox::up-button:disabled, QSpinBox::down-button:disabled {
+    background-color: #F1F5F9;
+    border-color: #E2E8F0;
+}
+
+QSpinBox::up-arrow {
+    image: url(__ARROW_UP__);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::down-arrow {
+    image: url(__ARROW_DOWN__);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::up-arrow:disabled {
+    image: url(__ARROW_UP_DISABLED__);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::down-arrow:disabled {
+    image: url(__ARROW_DOWN_DISABLED__);
+    width: 10px;
+    height: 10px;
+}
+
+QComboBox::drop-down, QDateTimeEdit::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 24px;
+    border-left: 1px solid #E2E8F0;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background-color: #F8FAFC;
+}
+
+QComboBox::down-arrow, QDateTimeEdit::down-arrow {
+    image: url(__ARROW_DOWN__);
+    width: 10px;
+    height: 10px;
+}
+
 QComboBox QAbstractItemView {
     background-color: #FFFFFF;
     color: #0F172A;
@@ -295,6 +540,26 @@ QGroupBox::title {
     padding: 0 6px;
 }
 """
+
+
+def _apply_icon_urls(template: str, urls: dict[str, str]) -> str:
+    return (
+        template.replace("__CHECK_WHITE__", urls.get("check_white", ""))
+        .replace("__RADIO_DOT__", urls.get("radio_dot", ""))
+        .replace("__ARROW_UP__", urls.get("arrow_up", ""))
+        .replace("__ARROW_DOWN__", urls.get("arrow_down", ""))
+        .replace("__ARROW_UP_DISABLED__", urls.get("arrow_up_disabled", ""))
+        .replace("__ARROW_DOWN_DISABLED__", urls.get("arrow_down_disabled", ""))
+    )
+
+
+def get_app_stylesheet() -> str:
+    """Build stylesheet with runtime-rendered vector icons for checkboxes, radios, and spinboxes."""
+    return _apply_icon_urls(_BASE_STYLESHEET_TEMPLATE, _ensure_ui_icon_urls())
+
+
+# Backwards-compatible fallback constant for tests importing APP_STYLESHEET directly
+APP_STYLESHEET = _apply_icon_urls(_BASE_STYLESHEET_TEMPLATE, {})
 
 
 def build_app_icon() -> QIcon:
