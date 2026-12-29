@@ -200,7 +200,7 @@ QHeaderView::section {
     font-size: 12px;
 }
 
-QLineEdit, QComboBox, QDateTimeEdit, QPlainTextEdit, QTextEdit {
+QLineEdit, QComboBox, QDateTimeEdit, QSpinBox, QPlainTextEdit, QTextEdit {
     background-color: #FFFFFF;
     color: #0F172A;
     border: 1px solid #CBD5E1;
@@ -210,7 +210,7 @@ QLineEdit, QComboBox, QDateTimeEdit, QPlainTextEdit, QTextEdit {
     selection-color: #FFFFFF;
 }
 
-QLineEdit:focus, QComboBox:focus, QDateTimeEdit:focus, QPlainTextEdit:focus {
+QLineEdit:focus, QComboBox:focus, QDateTimeEdit:focus, QSpinBox:focus, QPlainTextEdit:focus {
     border-color: #2563EB;
 }
 

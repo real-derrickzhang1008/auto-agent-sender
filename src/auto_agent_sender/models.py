@@ -63,6 +63,8 @@ class ScheduledTask:
     conversation_title: str = ""
     status: TaskStatus = TaskStatus.PENDING
     enabled: bool = True
+    shutdown_after_complete: bool = False
+    shutdown_delay_seconds: int = 60
     last_error: str = ""
     id: Optional[int] = None
     created_at: str = field(default_factory=now_iso)
@@ -77,6 +79,11 @@ class ScheduledTask:
         if self.window_title_hint:
             return f"{base} [{self.window_title_hint}]"
         return base
+
+    def post_action_summary(self) -> str:
+        if self.shutdown_after_complete:
+            return f"完成后关机 ({self.shutdown_delay_seconds}s)"
+        return "-"
 
 
 @dataclass
@@ -134,3 +141,5 @@ class SendResult:
     matched_window: str = ""
     matched_conversation: str = ""
     duration_ms: int = 0
+    shutdown_scheduled: bool = False
+    shutdown_delay_seconds: int = 0

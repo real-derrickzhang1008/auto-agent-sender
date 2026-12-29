@@ -3,12 +3,13 @@ from __future__ import annotations
 import threading
 from typing import Optional
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -30,10 +31,81 @@ from ..adapters import get_adapter
 from ..models import AgentType, ExecutionLog, ScheduledTask, SendResult, TaskStatus, WindowInfo
 from ..scheduler import TaskScheduler
 from ..storage import TaskStorage
-from ..win32_utils import is_workstation_locked
-from .task_dialog import TaskDialog
+from ..win32_utils import cancel_system_shutdown, is_workstation_locked
+from .task_dialog import TaskDialog, confirm_shutdown_settings
 from .theme import build_app_icon
 from .tray import AppTrayIcon
+
+
+class ShutdownCountdownDialog(QDialog):
+    """Non-blocking always-on-top alert letting the user abort a pending system shutdown."""
+
+    def __init__(
+        self,
+        task_name: str,
+        delay_seconds: int,
+        on_cancelled: Optional[callable] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._remaining = max(1, int(delay_seconds))
+        self._on_cancelled = on_cancelled
+
+        self.setWindowTitle("系统即将自动关机")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(18, 18, 18, 18)
+
+        title = QLabel(f"任务「{task_name}」已发送完成")
+        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #B45309;")
+        layout.addWidget(title)
+
+        self.countdown_label = QLabel()
+        self.countdown_label.setWordWrap(True)
+        self.countdown_label.setStyleSheet("font-size: 13px; color: #0F172A;")
+        layout.addWidget(self.countdown_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.btn_cancel = QPushButton("立即取消关机")
+        self.btn_cancel.setObjectName("DangerButton")
+        self.btn_cancel.clicked.connect(self._cancel_now)
+        btn_close = QPushButton("隐藏提示（继续倒计时）")
+        btn_close.clicked.connect(self.close)
+        btn_row.addWidget(btn_close)
+        btn_row.addWidget(self.btn_cancel)
+        layout.addLayout(btn_row)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._on_tick)
+        self._update_label()
+        self._timer.start(1000)
+
+    def _update_label(self) -> None:
+        self.countdown_label.setText(
+            f"Windows 已进入关机倒计时：约 {self._remaining} 秒后自动关机。\n"
+            "如果当前正在使用电脑，请点击下方「立即取消关机」。"
+        )
+
+    def _on_tick(self) -> None:
+        self._remaining = max(0, self._remaining - 1)
+        self._update_label()
+        if self._remaining <= 0:
+            self._timer.stop()
+
+    def _cancel_now(self) -> None:
+        ok, msg = cancel_system_shutdown()
+        if ok:
+            self._timer.stop()
+            if self._on_cancelled:
+                self._on_cancelled()
+            QMessageBox.information(self, "已取消关机", msg)
+            self.accept()
+        else:
+            QMessageBox.warning(self, "取消关机失败", f"未能取消关机：{msg}")
 
 
 class _MainSignals(QObject):
@@ -52,6 +124,7 @@ class MainWindow(QMainWindow):
         self._notified_tray_hint = False
         self._tasks_cache: list[ScheduledTask] = []
         self._diag_windows_cache: list[WindowInfo] = []
+        self._shutdown_dialog: Optional[ShutdownCountdownDialog] = None
 
         self._signals = _MainSignals()
         self._signals.refresh_all.connect(self._refresh_tables)
@@ -97,6 +170,12 @@ class MainWindow(QMainWindow):
         title_col.addWidget(lbl_sub)
         h_layout.addLayout(title_col)
         h_layout.addStretch()
+
+        self.btn_cancel_shutdown = QPushButton("取消待执行关机")
+        self.btn_cancel_shutdown.setObjectName("DangerButton")
+        self.btn_cancel_shutdown.setVisible(False)
+        self.btn_cancel_shutdown.clicked.connect(self._cancel_pending_shutdown)
+        h_layout.addWidget(self.btn_cancel_shutdown)
 
         self.status_badge = QLabel("调度器运行中")
         self.status_badge.setObjectName("StatusBadgeRunning")
@@ -163,9 +242,9 @@ class MainWindow(QMainWindow):
         layout.addLayout(bar)
 
         # Tasks table
-        self.tasks_table = QTableWidget(0, 7)
+        self.tasks_table = QTableWidget(0, 8)
         self.tasks_table.setHorizontalHeaderLabels(
-            ["状态", "任务名称", "目标 Agent", "目标会话 / 窗口", "计划执行时间", "消息摘要", "最近备注 / 错误"]
+            ["状态", "任务名称", "目标 Agent", "目标会话 / 窗口", "计划执行时间", "完成后动作", "消息摘要", "最近备注 / 错误"]
         )
         self.tasks_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tasks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -179,10 +258,11 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        self.tasks_table.setColumnWidth(1, 170)
-        self.tasks_table.setColumnWidth(3, 210)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        self.tasks_table.setColumnWidth(1, 165)
+        self.tasks_table.setColumnWidth(3, 195)
         layout.addWidget(self.tasks_table, 1)
 
         return tab
@@ -283,6 +363,7 @@ class MainWindow(QMainWindow):
             on_show=self._restore_from_tray,
             on_toggle_pause=self._toggle_scheduler,
             on_quit=self._quit_application,
+            on_cancel_shutdown=self._cancel_pending_shutdown,
         )
         self.tray.show()
 
@@ -363,12 +444,18 @@ class MainWindow(QMainWindow):
                 f"已执行于 {task.executed_at.replace('T', ' ')}" if task.executed_at else ""
             )
 
+            post_action_item = QTableWidgetItem(task.post_action_summary())
+            post_action_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if task.shutdown_after_complete:
+                post_action_item.setForeground(QColor("#B45309"))
+
             values = [
                 st_item,
                 QTableWidgetItem(task.name),
                 QTableWidgetItem(task.agent_type.display_name),
                 QTableWidgetItem(task.target_summary()),
                 QTableWidgetItem(task.scheduled_at.replace("T", " ")),
+                post_action_item,
                 QTableWidgetItem(msg_preview),
                 QTableWidgetItem(remark),
             ]
@@ -408,7 +495,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _create_task(self) -> None:
-        dlg = TaskDialog(self)
+        dlg = TaskDialog(self, storage=self.storage)
         if dlg.exec() == TaskDialog.DialogCode.Accepted:
             task = dlg.build_task()
             self.storage.create_task(task)
@@ -422,7 +509,7 @@ class MainWindow(QMainWindow):
         if task.status == TaskStatus.RUNNING:
             QMessageBox.warning(self, "任务执行中", "当前任务正在执行中，暂不可编辑。")
             return
-        dlg = TaskDialog(self, task=task)
+        dlg = TaskDialog(self, task=task, storage=self.storage)
         if dlg.exec() == TaskDialog.DialogCode.Accepted:
             updated = dlg.build_task()
             self.storage.update_task(updated)
@@ -435,7 +522,20 @@ class MainWindow(QMainWindow):
             return
         if task.status == TaskStatus.RUNNING:
             return
-        self.storage.set_task_enabled(task.id, not task.enabled)
+        target_enabled = not task.enabled
+        if target_enabled:
+            ok = confirm_shutdown_settings(
+                parent=self,
+                storage=self.storage,
+                scheduled_iso=task.scheduled_at,
+                delay_seconds=task.shutdown_delay_seconds,
+                enabled=True,
+                shutdown_enabled=task.shutdown_after_complete,
+                exclude_task_id=task.id,
+            )
+            if not ok:
+                return
+        self.storage.set_task_enabled(task.id, target_enabled)
         self._refresh_tables()
 
     def _delete_selected_task(self) -> None:
@@ -458,11 +558,16 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "未选中任务", "请先选择一条任务。")
             return
         if not dry_run:
+            shutdown_warn = (
+                f"\n\n警告：此任务已开启「完成后自动关机」，发送成功后将在 {task.shutdown_delay_seconds} 秒后关机！"
+                if task.shutdown_after_complete
+                else ""
+            )
             reply = QMessageBox.question(
                 self,
                 "确认立即发送",
                 f"确定立即向 {task.agent_type.display_name}（{task.target_summary()}）发送消息吗？\n\n"
-                f"内容预览：{task.message[:120]}",
+                f"内容预览：{task.message[:120]}{shutdown_warn}",
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
@@ -472,13 +577,41 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _cancel_pending_shutdown(self) -> None:
+        ok, msg = cancel_system_shutdown()
+        if ok:
+            self.btn_cancel_shutdown.setVisible(False)
+            if self._shutdown_dialog is not None:
+                self._shutdown_dialog.close()
+                self._shutdown_dialog = None
+            QMessageBox.information(self, "已取消关机", msg)
+        else:
+            QMessageBox.information(self, "取消关机结果", f"未能取消关机（可能当前没有待执行的关机任务）：\n{msg}")
+
     def _on_task_finished_ui(
         self, task: ScheduledTask, log: ExecutionLog, result: SendResult
     ) -> None:
         self._refresh_tables()
         prefix = "定位演练" if result.dry_run else "定时发送"
         if result.success:
-            self.tray.notify(f"{prefix}成功：{task.name}", result.detail, is_error=False)
+            if result.shutdown_scheduled:
+                self.btn_cancel_shutdown.setVisible(True)
+                self.tray.notify(
+                    f"发送成功，{result.shutdown_delay_seconds} 秒后自动关机",
+                    f"任务「{task.name}」已完成，如需取消请在主界面或托盘右键点击「取消待执行关机」。",
+                    is_error=True,
+                )
+                self._shutdown_dialog = ShutdownCountdownDialog(
+                    task_name=task.name,
+                    delay_seconds=result.shutdown_delay_seconds,
+                    on_cancelled=lambda: self.btn_cancel_shutdown.setVisible(False),
+                    parent=self,
+                )
+                self._shutdown_dialog.show()
+                self._shutdown_dialog.raise_()
+                self._shutdown_dialog.activateWindow()
+            else:
+                self.tray.notify(f"{prefix}成功：{task.name}", result.detail, is_error=False)
         else:
             self.tray.notify(
                 f"{prefix}中止/失败：{task.name}",

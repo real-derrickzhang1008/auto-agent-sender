@@ -20,12 +20,105 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from ..adapters import get_adapter
 from ..models import AgentType, ScheduledTask, TargetMode, TaskStatus, WindowInfo
+from ..storage import TaskStorage
+
+
+def _format_task_bullets(tasks: list[ScheduledTask], max_items: int = 5) -> str:
+    lines = [
+        f"  • {t.scheduled_at.replace('T', ' ')}  [{t.agent_type.display_name}] {t.name}"
+        for t in tasks[:max_items]
+    ]
+    if len(tasks) > max_items:
+        lines.append(f"  • ... 另有 {len(tasks) - max_items} 条任务")
+    return "\n".join(lines)
+
+
+def confirm_shutdown_settings(
+    parent: Optional[QWidget],
+    storage: Optional[TaskStorage],
+    scheduled_iso: str,
+    delay_seconds: int,
+    enabled: bool,
+    shutdown_enabled: bool,
+    exclude_task_id: Optional[int] = None,
+) -> bool:
+    """Run required single/double confirmation prompts for auto-shutdown tasks.
+
+    1. If `shutdown_enabled` is checked: always ask the user to confirm shutdown.
+    2. If there are subsequent enabled PENDING tasks at/after `scheduled_iso`:
+       require a SECOND explicit confirmation listing those tasks.
+    3. If `enabled` is True and an earlier pending task already has shutdown enabled:
+       warn the user proactively that the PC may shut down before this task runs.
+    """
+    sched_display = scheduled_iso.replace("T", " ")
+
+    if shutdown_enabled:
+        first_box = QMessageBox(parent)
+        first_box.setIcon(QMessageBox.Icon.Warning)
+        first_box.setWindowTitle("确认开启「任务完成后关机」")
+        first_box.setText(
+            f"你已勾选「任务发送成功后自动关机」（延迟 {delay_seconds} 秒）。\n\n"
+            f"本任务在 {sched_display} 发送成功后，系统将在 {delay_seconds} 秒倒计时后自动关机"
+            "（倒计时期间可一键取消；定位演练或发送失败不会触发关机）。\n\n"
+            "请确认届时重要文档均已保存，是否确定开启此关机选项？"
+        )
+        btn_ok = first_box.addButton("确认开启关机", QMessageBox.ButtonRole.AcceptRole)
+        btn_cancel = first_box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        first_box.setDefaultButton(btn_cancel)
+        first_box.exec()
+        if first_box.clickedButton() != btn_ok:
+            return False
+
+        if storage is not None:
+            later_tasks = storage.find_subsequent_pending_tasks(
+                scheduled_iso, exclude_task_id=exclude_task_id
+            )
+            if later_tasks:
+                second_box = QMessageBox(parent)
+                second_box.setIcon(QMessageBox.Icon.Critical)
+                second_box.setWindowTitle("二次确认：后续仍有其他待执行定时任务")
+                second_box.setText(
+                    f"警告：在本任务执行时间（{sched_display}）之后，仍有 {len(later_tasks)} 条已启用的待执行定时任务：\n\n"
+                    f"{_format_task_bullets(later_tasks)}\n\n"
+                    "若本任务完成后自动关机，上述后续定时任务将全部无法按时执行！\n"
+                    "请再次确认：是否仍然坚持开启「任务完成后关机」？"
+                )
+                btn_force = second_box.addButton("二次确认：仍要关机", QMessageBox.ButtonRole.AcceptRole)
+                btn_back = second_box.addButton("返回修改", QMessageBox.ButtonRole.RejectRole)
+                second_box.setDefaultButton(btn_back)
+                second_box.exec()
+                if second_box.clickedButton() != btn_force:
+                    return False
+
+    if enabled and storage is not None:
+        earlier_shutdowns = storage.find_preceding_shutdown_tasks(
+            scheduled_iso, exclude_task_id=exclude_task_id
+        )
+        if earlier_shutdowns:
+            warn_box = QMessageBox(parent)
+            warn_box.setIcon(QMessageBox.Icon.Warning)
+            warn_box.setWindowTitle("注意：更早时间已有「完成后关机」任务")
+            warn_box.setText(
+                f"提醒：在本任务计划时间（{sched_display}）之前，已存在 {len(earlier_shutdowns)} 条开启了「完成后关机」的待执行任务：\n\n"
+                f"{_format_task_bullets(earlier_shutdowns)}\n\n"
+                "电脑可能会在本任务执行前就已被上述任务关机，导致本任务无法触发。\n"
+                "确定仍然保存此任务吗？"
+            )
+            btn_cont = warn_box.addButton("已知晓，继续保存", QMessageBox.ButtonRole.AcceptRole)
+            btn_back = warn_box.addButton("返回修改", QMessageBox.ButtonRole.RejectRole)
+            warn_box.setDefaultButton(btn_back)
+            warn_box.exec()
+            if warn_box.clickedButton() != btn_cont:
+                return False
+
+    return True
 
 
 class _ScanSignals(QObject):
@@ -36,22 +129,29 @@ class _ScanSignals(QObject):
 class TaskDialog(QDialog):
     """Dialog to create or edit a single-shot scheduled send task."""
 
-    def __init__(self, parent: Optional[QWidget] = None, task: Optional[ScheduledTask] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        task: Optional[ScheduledTask] = None,
+        storage: Optional[TaskStorage] = None,
+    ) -> None:
         super().__init__(parent)
         self._editing_task = task
+        self._storage = storage
         self._windows_cache: list[WindowInfo] = []
         self._signals = _ScanSignals()
         self._signals.windows_ready.connect(self._on_windows_ready)
         self._signals.conversations_ready.connect(self._on_conversations_ready)
 
         self.setWindowTitle("编辑定时任务" if task else "新建定时任务")
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(640)
         self._build_ui()
         if task is not None:
             self._populate_from_task(task)
         else:
             default_dt = datetime.now() + timedelta(minutes=5)
             self.dt_edit.setDateTime(QDateTime(default_dt))
+        self._update_shutdown_fields()
         self._scan_windows_async()
 
     def _build_ui(self) -> None:
@@ -133,7 +233,7 @@ class TaskDialog(QDialog):
 
         # Message text
         self.msg_edit = QPlainTextEdit()
-        self.msg_edit.setMinimumHeight(130)
+        self.msg_edit.setMinimumHeight(120)
         self.msg_edit.setPlaceholderText(
             "请输入要发送给 Agent 的文字内容（支持中文与多行换行，发送时自动备份并恢复系统剪贴板）"
         )
@@ -143,6 +243,30 @@ class TaskDialog(QDialog):
         self.enabled_check = QCheckBox("启用此定时任务（到点自动执行一次）")
         self.enabled_check.setChecked(True)
         form.addRow("", self.enabled_check)
+
+        # Auto-shutdown after complete option
+        shutdown_row = QHBoxLayout()
+        self.shutdown_check = QCheckBox("任务完成后自动关机")
+        self.shutdown_check.toggled.connect(self._update_shutdown_fields)
+        self.lbl_shutdown_delay = QLabel("延迟倒计时：")
+        self.shutdown_delay_spin = QSpinBox()
+        self.shutdown_delay_spin.setRange(10, 86400)
+        self.shutdown_delay_spin.setValue(60)
+        self.shutdown_delay_spin.setSuffix(" 秒")
+        self.shutdown_delay_spin.setToolTip("发送成功后等待多少秒执行 Windows 关机（倒计时期间可随时一键取消）")
+        shutdown_row.addWidget(self.shutdown_check)
+        shutdown_row.addSpacing(12)
+        shutdown_row.addWidget(self.lbl_shutdown_delay)
+        shutdown_row.addWidget(self.shutdown_delay_spin)
+        shutdown_row.addStretch()
+        form.addRow("完成后动作：", shutdown_row)
+
+        self.shutdown_hint_label = QLabel(
+            "注意：开启后保存时将弹窗确认；若后续存在其他待执行任务还将触发二次确认。发送失败或定位演练不会关机。"
+        )
+        self.shutdown_hint_label.setWordWrap(True)
+        self.shutdown_hint_label.setStyleSheet("color: #B45309; font-size: 12px;")
+        form.addRow("", self.shutdown_hint_label)
 
         root.addLayout(form)
 
@@ -183,6 +307,12 @@ class TaskDialog(QDialog):
         self.conv_combo.setEnabled(is_specific)
         self.btn_scan_conv.setEnabled(is_specific)
 
+    def _update_shutdown_fields(self) -> None:
+        checked = self.shutdown_check.isChecked()
+        self.lbl_shutdown_delay.setEnabled(checked)
+        self.shutdown_delay_spin.setEnabled(checked)
+        self.shutdown_hint_label.setVisible(checked)
+
     def _populate_from_task(self, task: ScheduledTask) -> None:
         self.name_edit.setText(task.name)
         idx = self.agent_combo.findData(task.agent_type)
@@ -201,7 +331,10 @@ class TaskDialog(QDialog):
             self.dt_edit.setDateTime(QDateTime(datetime.now() + timedelta(minutes=5)))
         self.msg_edit.setPlainText(task.message)
         self.enabled_check.setChecked(task.enabled)
+        self.shutdown_check.setChecked(task.shutdown_after_complete)
+        self.shutdown_delay_spin.setValue(max(10, int(task.shutdown_delay_seconds)))
         self._update_mode_fields()
+        self._update_shutdown_fields()
 
     def _scan_windows_async(self) -> None:
         agent = self._current_agent()
@@ -310,6 +443,22 @@ class TaskDialog(QDialog):
             QMessageBox.warning(self, "请指定目标对话", "已选择「发送到指定对话」，请从列表选择或手动输入对话标题。")
             return
 
+        scheduled_dt = self.dt_edit.dateTime().toPyDateTime().replace(microsecond=0)
+        scheduled_iso = scheduled_dt.isoformat(timespec="seconds")
+        editing_id = self._editing_task.id if self._editing_task is not None else None
+
+        ok = confirm_shutdown_settings(
+            parent=self,
+            storage=self._storage,
+            scheduled_iso=scheduled_iso,
+            delay_seconds=self.shutdown_delay_spin.value(),
+            enabled=self.enabled_check.isChecked(),
+            shutdown_enabled=self.shutdown_check.isChecked(),
+            exclude_task_id=editing_id,
+        )
+        if not ok:
+            return
+
         self.accept()
 
     def build_task(self) -> ScheduledTask:
@@ -321,6 +470,8 @@ class TaskDialog(QDialog):
         scheduled_dt = self.dt_edit.dateTime().toPyDateTime().replace(microsecond=0)
         scheduled_iso = scheduled_dt.isoformat(timespec="seconds")
         enabled = self.enabled_check.isChecked()
+        shutdown_after = self.shutdown_check.isChecked()
+        shutdown_delay = int(self.shutdown_delay_spin.value())
 
         name = self.name_edit.text().strip()
         if not name:
@@ -329,7 +480,7 @@ class TaskDialog(QDialog):
             name = f"{agent.display_name} · {target_label} · {snippet}"
 
         if self._editing_task is not None:
-            task = ScheduledTask(
+            return ScheduledTask(
                 id=self._editing_task.id,
                 name=name,
                 agent_type=agent,
@@ -340,11 +491,12 @@ class TaskDialog(QDialog):
                 scheduled_at=scheduled_iso,
                 status=TaskStatus.PENDING if enabled else TaskStatus.DISABLED,
                 enabled=enabled,
+                shutdown_after_complete=shutdown_after,
+                shutdown_delay_seconds=shutdown_delay,
                 last_error="",
                 created_at=self._editing_task.created_at,
                 executed_at=None if enabled else self._editing_task.executed_at,
             )
-            return task
 
         return ScheduledTask(
             name=name,
@@ -356,4 +508,6 @@ class TaskDialog(QDialog):
             scheduled_at=scheduled_iso,
             status=TaskStatus.PENDING if enabled else TaskStatus.DISABLED,
             enabled=enabled,
+            shutdown_after_complete=shutdown_after,
+            shutdown_delay_seconds=shutdown_delay,
         )

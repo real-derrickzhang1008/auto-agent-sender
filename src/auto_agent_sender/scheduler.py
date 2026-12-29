@@ -9,6 +9,7 @@ from .adapters import get_adapter
 from .adapters.base import BaseAgentAdapter
 from .models import AgentType, ExecutionLog, ScheduledTask, SendResult, now_iso
 from .storage import TaskStorage
+from .win32_utils import schedule_system_shutdown
 
 
 class TaskScheduler:
@@ -18,12 +19,14 @@ class TaskScheduler:
         self,
         storage: TaskStorage,
         adapter_resolver: Callable[[AgentType], BaseAgentAdapter] = get_adapter,
+        shutdown_handler: Callable[[int, str], tuple[bool, str]] = schedule_system_shutdown,
         on_task_finished: Optional[Callable[[ScheduledTask, ExecutionLog, SendResult], None]] = None,
         on_state_changed: Optional[Callable[[], None]] = None,
         poll_interval_s: float = 1.0,
     ) -> None:
         self.storage = storage
         self._adapter_resolver = adapter_resolver
+        self._shutdown_handler = shutdown_handler
         self._on_task_finished = on_task_finished
         self._on_state_changed = on_state_changed
         self.poll_interval_s = poll_interval_s
@@ -100,6 +103,24 @@ class TaskScheduler:
                     error_code="UNEXPECTED_ERROR",
                     detail=f"执行异常：{exc}",
                 )
+
+            if task.shutdown_after_complete:
+                if dry_run:
+                    result.detail += "（定位演练不触发自动关机）"
+                elif result.success:
+                    delay = max(10, int(task.shutdown_delay_seconds))
+                    ok, shutdown_msg = self._shutdown_handler(
+                        delay,
+                        f"Auto Agent Sender: 任务「{task.name}」已发送完成，系统将在 {delay} 秒后自动关机",
+                    )
+                    if ok:
+                        result.shutdown_scheduled = True
+                        result.shutdown_delay_seconds = delay
+                        result.detail += f"；{shutdown_msg}"
+                    else:
+                        result.detail += f"；但触发自动关机失败：{shutdown_msg}"
+                else:
+                    result.detail += "（因本次发送未成功，未触发自动关机）"
 
             preview = task.message.replace("\r", " ").replace("\n", " ")[:120]
             log = ExecutionLog(

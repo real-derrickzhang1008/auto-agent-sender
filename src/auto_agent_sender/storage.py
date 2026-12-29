@@ -45,6 +45,8 @@ class TaskStorage:
                     scheduled_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    shutdown_after_complete INTEGER NOT NULL DEFAULT 0,
+                    shutdown_delay_seconds INTEGER NOT NULL DEFAULT 60,
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -52,6 +54,18 @@ class TaskStorage:
                 )
                 """
             )
+            # Seamless schema migration for existing v0.1 databases
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            if "shutdown_after_complete" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN shutdown_after_complete INTEGER NOT NULL DEFAULT 0"
+                )
+            if "shutdown_delay_seconds" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN shutdown_delay_seconds INTEGER NOT NULL DEFAULT 60"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS execution_logs (
@@ -81,6 +95,7 @@ class TaskStorage:
 
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> ScheduledTask:
+        keys = row.keys()
         return ScheduledTask(
             id=row["id"],
             name=row["name"],
@@ -92,6 +107,12 @@ class TaskStorage:
             scheduled_at=row["scheduled_at"],
             status=TaskStatus(row["status"]),
             enabled=bool(row["enabled"]),
+            shutdown_after_complete=bool(row["shutdown_after_complete"])
+            if "shutdown_after_complete" in keys
+            else False,
+            shutdown_delay_seconds=int(row["shutdown_delay_seconds"])
+            if "shutdown_delay_seconds" in keys
+            else 60,
             last_error=row["last_error"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -129,8 +150,9 @@ class TaskStorage:
                 INSERT INTO tasks (
                     name, agent_type, target_mode, window_title_hint,
                     conversation_title, message, scheduled_at, status,
-                    enabled, last_error, created_at, updated_at, executed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    enabled, shutdown_after_complete, shutdown_delay_seconds,
+                    last_error, created_at, updated_at, executed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task.name,
@@ -142,6 +164,8 @@ class TaskStorage:
                     task.scheduled_at,
                     task.status.value,
                     int(task.enabled),
+                    int(task.shutdown_after_complete),
+                    int(task.shutdown_delay_seconds),
                     task.last_error,
                     task.created_at,
                     task.updated_at,
@@ -161,7 +185,8 @@ class TaskStorage:
                 UPDATE tasks SET
                     name = ?, agent_type = ?, target_mode = ?, window_title_hint = ?,
                     conversation_title = ?, message = ?, scheduled_at = ?, status = ?,
-                    enabled = ?, last_error = ?, updated_at = ?, executed_at = ?
+                    enabled = ?, shutdown_after_complete = ?, shutdown_delay_seconds = ?,
+                    last_error = ?, updated_at = ?, executed_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -174,6 +199,8 @@ class TaskStorage:
                     task.scheduled_at,
                     task.status.value,
                     int(task.enabled),
+                    int(task.shutdown_after_complete),
+                    int(task.shutdown_delay_seconds),
                     task.last_error,
                     task.updated_at,
                     task.executed_at,
@@ -181,6 +208,58 @@ class TaskStorage:
                 ),
             )
         return task
+
+    def find_subsequent_pending_tasks(
+        self, scheduled_at: str, exclude_task_id: Optional[int] = None
+    ) -> list[ScheduledTask]:
+        """Find enabled PENDING tasks scheduled at or after `scheduled_at`."""
+        with self._lock, self._connect() as conn:
+            if exclude_task_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = ? AND enabled = 1 AND scheduled_at >= ? AND id != ?
+                    ORDER BY scheduled_at ASC, id ASC
+                    """,
+                    (TaskStatus.PENDING.value, scheduled_at, exclude_task_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = ? AND enabled = 1 AND scheduled_at >= ?
+                    ORDER BY scheduled_at ASC, id ASC
+                    """,
+                    (TaskStatus.PENDING.value, scheduled_at),
+                ).fetchall()
+            return [self._row_to_task(r) for r in rows]
+
+    def find_preceding_shutdown_tasks(
+        self, scheduled_at: str, exclude_task_id: Optional[int] = None
+    ) -> list[ScheduledTask]:
+        """Find enabled PENDING tasks with shutdown enabled scheduled at or before `scheduled_at`."""
+        with self._lock, self._connect() as conn:
+            if exclude_task_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = ? AND enabled = 1 AND shutdown_after_complete = 1
+                      AND scheduled_at <= ? AND id != ?
+                    ORDER BY scheduled_at ASC, id ASC
+                    """,
+                    (TaskStatus.PENDING.value, scheduled_at, exclude_task_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = ? AND enabled = 1 AND shutdown_after_complete = 1
+                      AND scheduled_at <= ?
+                    ORDER BY scheduled_at ASC, id ASC
+                    """,
+                    (TaskStatus.PENDING.value, scheduled_at),
+                ).fetchall()
+            return [self._row_to_task(r) for r in rows]
 
     def get_task(self, task_id: int) -> Optional[ScheduledTask]:
         with self._lock, self._connect() as conn:

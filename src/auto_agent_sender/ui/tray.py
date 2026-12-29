@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
@@ -9,7 +9,7 @@ from .theme import build_app_icon
 
 
 class AppTrayIcon(QSystemTrayIcon):
-    """System tray controller with show/hide, scheduler toggle, exit, and notifications."""
+    """System tray controller with show/hide, scheduler toggle, cancel shutdown, exit, and notifications."""
 
     def __init__(
         self,
@@ -17,11 +17,13 @@ class AppTrayIcon(QSystemTrayIcon):
         on_show: Callable[[], None],
         on_toggle_pause: Callable[[], None],
         on_quit: Callable[[], None],
+        on_cancel_shutdown: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(build_app_icon(), parent)
         self._on_show = on_show
         self._on_toggle_pause = on_toggle_pause
         self._on_quit = on_quit
+        self._on_cancel_shutdown = on_cancel_shutdown
 
         self.setToolTip("Auto Agent Sender - 本地定时发送助手")
 
@@ -33,6 +35,13 @@ class AppTrayIcon(QSystemTrayIcon):
         self.act_pause = QAction("暂停调度", menu)
         self.act_pause.triggered.connect(self._on_toggle_pause)
         menu.addAction(self.act_pause)
+
+        if self._on_cancel_shutdown is not None:
+            self.act_cancel_shutdown = QAction("取消待执行关机", menu)
+            self.act_cancel_shutdown.triggered.connect(self._on_cancel_shutdown)
+            menu.addAction(self.act_cancel_shutdown)
+        else:
+            self.act_cancel_shutdown = None
 
         menu.addSeparator()
 

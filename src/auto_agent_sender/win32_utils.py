@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import os
+import subprocess
 import time
 from typing import Optional
 
@@ -480,3 +481,43 @@ def send_key_enter() -> None:
         INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=VK_RETURN, dwFlags=KEYEVENTF_KEYUP)),
     ]
     _send_inputs(items)
+
+
+def schedule_system_shutdown(delay_seconds: int = 60, reason: str = "") -> tuple[bool, str]:
+    """Schedule a Windows system shutdown using the official `shutdown.exe` command."""
+    delay = max(10, min(86400, int(delay_seconds)))
+    comment = (reason or "Auto Agent Sender: 任务已完成，系统将自动关机")[:240]
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["shutdown", "/s", "/t", str(delay), "/c", comment],
+            capture_output=True,
+            text=True,
+            creationflags=creation_flags,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return True, f"已安排系统在 {delay} 秒后关机"
+        err = (proc.stderr or proc.stdout or f"退出码 {proc.returncode}").strip()
+        return False, err
+    except Exception as exc:
+        return False, str(exc)
+
+
+def cancel_system_shutdown() -> tuple[bool, str]:
+    """Abort a pending Windows shutdown (`shutdown /a`)."""
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["shutdown", "/a"],
+            capture_output=True,
+            text=True,
+            creationflags=creation_flags,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return True, "已成功取消待执行的系统关机"
+        err = (proc.stderr or proc.stdout or f"退出码 {proc.returncode}").strip()
+        return False, err
+    except Exception as exc:
+        return False, str(exc)
