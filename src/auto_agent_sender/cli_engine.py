@@ -34,6 +34,8 @@ _AGY_ROW_RE = re.compile(
     r"(?P<title>.+?)\s*$"
 )
 
+_MAX_LOG_OUTPUT_CHARS = 6000
+
 
 def _normalize(text: str) -> str:
     return " ".join(text.strip().lower().split())
@@ -66,6 +68,62 @@ def _format_iso_ts(raw: str) -> str:
         return raw[:16].replace("T", " ")
 
 
+def _clip_tail(text: str, limit: int = _MAX_LOG_OUTPUT_CHARS) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return f"...(前面已省略 {len(text) - limit} 字符)...\n" + text[-limit:]
+
+
+def _is_thread_writer_conflict(text: str) -> bool:
+    low = text.lower()
+    return "thread-store conflict" in low or "already has an active writer" in low
+
+
+def extract_cli_error_summary(stderr: str, stdout: str, returncode: int) -> tuple[str, str]:
+    """Return (concise_headline, full_diagnostic_detail) without chopping off trailing errors."""
+    combined = "\n".join(part for part in (stderr.strip(), stdout.strip()) if part).strip()
+    low = combined.lower()
+
+    hint = ""
+    if _is_thread_writer_conflict(combined):
+        hint = "会话写入锁冲突（该会话正由桌面客户端或其他进程持有写入锁）"
+    elif any(k in low for k in ("usage limit", "rate limit", "too many requests", "quota", "429")):
+        hint = "账号额度已达上限或触发频率限制"
+    elif any(k in low for k in ("not logged in", "unauthorized", "authentication", "401", "please sign in")):
+        hint = "CLI 登录状态已失效，请先重新登录官方 CLI"
+
+    # Pick the most informative non-banner error line (searching from the end so real errors win)
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    error_line = ""
+    for ln in reversed(lines):
+        ln_low = ln.lower()
+        if any(
+            k in ln_low
+            for k in ("error", "failed", "conflict", "limit", "denied", "exception", "fatal", "invalid", "not found")
+        ):
+            error_line = ln
+            break
+    if not error_line and lines:
+        error_line = lines[-1]
+
+    if hint and error_line:
+        headline = f"{hint} | {error_line[:240]}"
+    elif hint:
+        headline = hint
+    elif error_line:
+        headline = error_line[:260]
+    else:
+        headline = f"退出码 {returncode}（无错误输出）"
+
+    sections: list[str] = [headline]
+    if stderr.strip():
+        sections.append(f"\n[STDERR]\n{_clip_tail(stderr, 3500)}")
+    if stdout.strip():
+        sections.append(f"\n[STDOUT]\n{_clip_tail(stdout, 2000)}")
+    return headline, "\n".join(sections)
+
+
 def parse_agy_conversations_output(stdout: str) -> list[CLIConversationItem]:
     """Parse stdout of `agy conversations list --limit 0 --sort age`, sorted newest-first."""
     items: list[CLIConversationItem] = []
@@ -94,7 +152,6 @@ def match_cli_conversation(
     sid = target_session_id.strip()
     raw_title = target_title.strip()
 
-    # If the user pasted a UUID into the conversation text box, treat it as session_id
     if not sid and _UUID_RE.match(raw_title):
         sid = raw_title
 
@@ -103,14 +160,12 @@ def match_cli_conversation(
             if item.session_id.lower() == sid.lower():
                 return item, "", ""
         if _UUID_RE.match(sid):
-            # Allow explicit UUID even if outside current scan limit
             return CLIConversationItem(session_id=sid, title=raw_title or sid), "", ""
         return None, "CONVERSATION_NOT_FOUND", f"未找到 CLI 会话 ID「{sid}」"
 
     if not raw_title:
         return None, "CONVERSATION_NOT_FOUND", "未指定目标 CLI 历史对话"
 
-    # Match by exact title -> normalized title -> unique substring
     exact = [c for c in items if c.title.strip() == raw_title]
     if len(exact) == 1:
         return exact[0], "", ""
@@ -156,7 +211,7 @@ class BaseCLIRunner(ABC):
     def __init__(
         self,
         subprocess_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-        timeout_seconds: int = 600,
+        timeout_seconds: int = 3600,
     ) -> None:
         self._run = subprocess_runner
         self.timeout_seconds = timeout_seconds
@@ -178,6 +233,21 @@ class BaseCLIRunner(ABC):
         effective_cwd: Optional[str],
     ) -> tuple[list[str], Optional[str]]:
         """Return (argv, optional_stdin_text) for the official CLI command."""
+
+    def try_handle_nonzero_fallback(
+        self,
+        exe_path: str,
+        task: ScheduledTask,
+        resolved_session: Optional[CLIConversationItem],
+        effective_cwd: Optional[str],
+        failed_proc: subprocess.CompletedProcess,
+        matched_conv_label: str,
+    ) -> Optional[tuple[bool, str, str]]:
+        """Optional hook for subclass-specific official CLI recovery (e.g., Codex queue on active writer lock).
+
+        Return None to keep the original error, or (success, error_code, detail).
+        """
+        return None
 
     def diagnose_cli(self) -> str:
         exe = self.find_executable()
@@ -265,7 +335,7 @@ class BaseCLIRunner(ABC):
         argv, stdin_text = self.build_command(exe, task, resolved_session, effective_cwd)
 
         if dry_run:
-            cmd_preview = " ".join(argv[:5]) + (" ..." if len(argv) > 5 else "")
+            cmd_preview = " ".join(argv[:6]) + (" ..." if len(argv) > 6 else "")
             cwd_note = f"，目录: {effective_cwd}" if effective_cwd else ""
             return _done(
                 True,
@@ -308,19 +378,36 @@ class BaseCLIRunner(ABC):
         stderr_clean = (proc.stderr or "").strip()
 
         if proc.returncode != 0:
-            err_snippet = (stderr_clean or stdout_clean or f"退出码 {proc.returncode}")
-            err_snippet = " ".join(err_snippet.splitlines())[:220]
+            fallback = self.try_handle_nonzero_fallback(
+                exe_path=exe,
+                task=task,
+                resolved_session=resolved_session,
+                effective_cwd=effective_cwd,
+                failed_proc=proc,
+                matched_conv_label=matched_conv_label,
+            )
+            if fallback is not None:
+                fb_ok, fb_code, fb_detail = fallback
+                return _done(fb_ok, error_code=fb_code, detail=fb_detail, matched_conv=matched_conv_label)
+
+            _, full_err = extract_cli_error_summary(stderr_clean, stdout_clean, proc.returncode)
+            cmd_line = " ".join(argv[:6]) + (" ..." if len(argv) > 6 else "")
+            detail = (
+                f"{self.cli_label} 返回错误（退出码 {proc.returncode}）：{full_err}\n"
+                f"\n[执行命令] {cmd_line}"
+                + (f"\n[工作目录] {effective_cwd}" if effective_cwd else "")
+            )
             return _done(
                 False,
                 error_code="CLI_EXIT_NONZERO",
-                detail=f"{self.cli_label} 返回错误（退出码 {proc.returncode}）：{err_snippet}",
+                detail=detail,
                 matched_conv=matched_conv_label,
             )
 
-        reply_preview = " ".join(stdout_clean.splitlines())[:180]
+        reply_preview = " ".join(stdout_clean.splitlines())[:240]
         detail = f"已通过官方 {self.cli_label} 发送成功（目标：{matched_conv_label}）"
         if reply_preview:
-            detail += f" | 回复摘要：{reply_preview}"
+            detail += f"\n\n[回复摘要]\n{_clip_tail(stdout_clean, 2500)}"
         return _done(True, detail=detail, matched_conv=matched_conv_label)
 
 
@@ -376,7 +463,7 @@ class AntigravityCLIRunner(BaseCLIRunner):
 
 
 class CodexCLIRunner(BaseCLIRunner):
-    """Official OpenAI Codex CLI (`codex`) runner with shared local session history support."""
+    """Official OpenAI Codex CLI (`codex`) runner with shared history and active-writer queue fallback."""
 
     agent_type = AgentType.CODEX
     cli_label = "Codex CLI (codex)"
@@ -386,7 +473,7 @@ class CodexCLIRunner(BaseCLIRunner):
         self,
         codex_home: Optional[Path] = None,
         subprocess_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-        timeout_seconds: int = 600,
+        timeout_seconds: int = 3600,
     ) -> None:
         super().__init__(subprocess_runner=subprocess_runner, timeout_seconds=timeout_seconds)
         self._codex_home = codex_home
@@ -399,16 +486,46 @@ class CodexCLIRunner(BaseCLIRunner):
             return Path(env_home)
         return Path.home() / ".codex"
 
+    @staticmethod
+    def _resolve_native_codex_exe(npm_root: Path) -> Optional[str]:
+        """Locate native codex.exe bundled inside `@openai/codex` to avoid cmd.exe quoting issues."""
+        pkg_root = npm_root / "node_modules" / "@openai" / "codex"
+        if not pkg_root.is_dir():
+            return None
+        for exe in pkg_root.rglob("codex.exe"):
+            if exe.is_file():
+                return str(exe)
+        return None
+
     def find_executable(self) -> Optional[str]:
-        for name in ("codex.cmd", "codex.exe", "codex"):
-            found = shutil.which(name)
-            if found and not found.lower().endswith(".ps1"):
-                return found
+        # 1. Direct native codex.exe on PATH
+        direct_exe = shutil.which("codex.exe")
+        if direct_exe:
+            return direct_exe
+
+        # 2. Native codex.exe bundled under the npm directory hosting codex.cmd
+        cmd_on_path = shutil.which("codex.cmd")
+        if cmd_on_path:
+            native = self._resolve_native_codex_exe(Path(cmd_on_path).resolve().parent)
+            if native:
+                return native
+
         appdata = os.environ.get("APPDATA", "")
         if appdata:
-            candidate = Path(appdata) / "npm" / "codex.cmd"
-            if candidate.is_file():
-                return str(candidate)
+            npm_dir = Path(appdata) / "npm"
+            native = self._resolve_native_codex_exe(npm_dir)
+            if native:
+                return native
+            cmd_fallback = npm_dir / "codex.cmd"
+            if cmd_fallback.is_file():
+                return str(cmd_fallback)
+
+        # 3. Fallback to codex.cmd / codex on PATH
+        if cmd_on_path:
+            return cmd_on_path
+        generic = shutil.which("codex")
+        if generic and not generic.lower().endswith(".ps1"):
+            return generic
         return None
 
     def list_history(self, limit: int = 80) -> list[CLIConversationItem]:
@@ -465,7 +582,6 @@ class CodexCLIRunner(BaseCLIRunner):
                     raw_name = (row["name"] or "").strip()
                     raw_title = (row["title"] or "").strip()
                     display_title = raw_name or raw_title or "(无标题)"
-                    # Collapse multiline first-message titles into a single readable line
                     display_title = " ".join(display_title.splitlines())
                     results.append(
                         CLIConversationItem(
@@ -538,6 +654,85 @@ class CodexCLIRunner(BaseCLIRunner):
             argv.extend(["-C", effective_cwd])
         argv.append("-")
         return argv, task.message
+
+    def try_handle_nonzero_fallback(
+        self,
+        exe_path: str,
+        task: ScheduledTask,
+        resolved_session: Optional[CLIConversationItem],
+        effective_cwd: Optional[str],
+        failed_proc: subprocess.CompletedProcess,
+        matched_conv_label: str,
+    ) -> Optional[tuple[bool, str, str]]:
+        """When `codex exec resume` hits an active writer lock (e.g. open in Codex Desktop),
+        automatically fall back to official `codex queue --thread <id> --message <msg> --resume`.
+        """
+        if resolved_session is None:
+            return None
+        combined = f"{failed_proc.stderr or ''}\n{failed_proc.stdout or ''}"
+        if not _is_thread_writer_conflict(combined):
+            return None
+
+        queue_argv = [
+            exe_path,
+            "queue",
+            "--thread",
+            resolved_session.session_id,
+            "--message",
+            task.message,
+            "--resume",
+        ]
+        if effective_cwd:
+            queue_argv.extend(["-C", effective_cwd])
+
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            q_proc = self._run(
+                queue_argv,
+                cwd=effective_cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                creationflags=creation_flags,
+            )
+        except Exception as exc:
+            return (
+                False,
+                "CLI_THREAD_LOCKED",
+                (
+                    f"目标 Codex 会话「{matched_conv_label}」正被 Codex 桌面端或其他进程占用（thread-store conflict），"
+                    f"且自动改用官方 `codex queue` 投递时异常：{exc}\n\n"
+                    f"[原始 exec resume 错误]\n{_clip_tail(combined, 2000)}"
+                ),
+            )
+
+        q_out = (q_proc.stdout or "").strip()
+        q_err = (q_proc.stderr or "").strip()
+        if q_proc.returncode == 0:
+            extra = "\n".join(part for part in (q_out, q_err) if part).strip()
+            detail = (
+                f"检测到目标会话「{matched_conv_label}」正由 Codex 桌面端/其他进程持有写入锁（thread-store conflict），"
+                f"已自动改用官方 `codex queue` 将消息投递到该会话队列。"
+            )
+            if extra:
+                detail += f"\n\n[codex queue 输出]\n{_clip_tail(extra, 2000)}"
+            return True, "", detail
+
+        _, q_full_err = extract_cli_error_summary(q_err, q_out, q_proc.returncode)
+        return (
+            False,
+            "CLI_THREAD_LOCKED",
+            (
+                f"目标 Codex 会话「{matched_conv_label}」正被 Codex 桌面端或其他进程占用（thread-store conflict），"
+                f"且自动改用官方 `codex queue` 也返回失败（退出码 {q_proc.returncode}）：{q_full_err}\n\n"
+                "建议处理方式：\n"
+                "  1. 若希望在 Codex 桌面端保持打开时定时发送，请改用「桌面 UI 模拟」模式；\n"
+                "  2. 或在定时前先在 Codex 桌面端关闭/切换离开该线程，以释放写入锁。\n\n"
+                f"[原始 exec resume 输出]\n{_clip_tail(combined, 2000)}"
+            ),
+        )
 
 
 _CLI_RUNNERS: dict[AgentType, BaseCLIRunner] = {

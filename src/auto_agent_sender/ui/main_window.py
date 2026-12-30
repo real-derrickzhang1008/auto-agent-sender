@@ -124,6 +124,41 @@ class _MainSignals(QObject):
     diag_report_ready = pyqtSignal(str)
 
 
+class TextDetailDialog(QDialog):
+    """Modal dialog displaying complete untruncated task error or execution log details."""
+
+    def __init__(self, title: str, content: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(740, 480)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        self.viewer = QPlainTextEdit()
+        self.viewer.setReadOnly(True)
+        self.viewer.setPlainText(content)
+        layout.addWidget(self.viewer, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_copy = QPushButton("复制全部内容")
+        btn_copy.clicked.connect(self._copy_all)
+        btn_close = QPushButton("关闭")
+        btn_close.setObjectName("PrimaryButton")
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_copy)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+    def _copy_all(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.viewer.toPlainText())
+            QMessageBox.information(self, "已复制", "已将完整日志/报错详情复制到剪贴板。")
+
+
 class MainWindow(QMainWindow):
     def __init__(self, storage: TaskStorage, scheduler: TaskScheduler) -> None:
         super().__init__()
@@ -132,6 +167,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._notified_tray_hint = False
         self._tasks_cache: list[ScheduledTask] = []
+        self._logs_cache: list[ExecutionLog] = []
         self._diag_windows_cache: list[WindowInfo] = []
         self._shutdown_dialog: Optional[ShutdownCountdownDialog] = None
 
@@ -242,11 +278,20 @@ class MainWindow(QMainWindow):
         self.btn_dry_run.clicked.connect(lambda: self._run_selected_task(dry_run=True))
         self.btn_run_now = QPushButton("立即发送")
         self.btn_run_now.clicked.connect(lambda: self._run_selected_task(dry_run=False))
+        self.btn_view_task_err = QPushButton("查看报错/备注")
+        self.btn_view_task_err.clicked.connect(self._view_selected_task_remark)
         self.btn_delete = QPushButton("删除")
         self.btn_delete.setObjectName("DangerButton")
         self.btn_delete.clicked.connect(self._delete_selected_task)
 
-        for b in (self.btn_edit, self.btn_toggle_enable, self.btn_dry_run, self.btn_run_now, self.btn_delete):
+        for b in (
+            self.btn_edit,
+            self.btn_toggle_enable,
+            self.btn_dry_run,
+            self.btn_run_now,
+            self.btn_view_task_err,
+            self.btn_delete,
+        ):
             bar.addWidget(b)
         layout.addLayout(bar)
 
@@ -284,28 +329,39 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         bar = QHBoxLayout()
-        lbl = QLabel("最近 200 条执行记录（包含定时触发、手动立即发送与定位演练）")
+        lbl = QLabel("最近 200 条执行记录（单击下方可看完整详情，双击弹出大窗查看/复制）")
         lbl.setStyleSheet("color: #64748B;")
         bar.addWidget(lbl)
         bar.addStretch()
 
+        btn_detail = QPushButton("查看完整详情")
+        btn_detail.clicked.connect(self._open_selected_log_dialog)
+        btn_copy_log = QPushButton("复制选中详情")
+        btn_copy_log.clicked.connect(self._copy_selected_log_detail)
         btn_refresh = QPushButton("刷新")
         btn_refresh.clicked.connect(self._refresh_logs_table)
         btn_clear = QPushButton("清空日志")
         btn_clear.setObjectName("DangerButton")
         btn_clear.clicked.connect(self._clear_logs)
+        bar.addWidget(btn_detail)
+        bar.addWidget(btn_copy_log)
         bar.addWidget(btn_refresh)
         bar.addWidget(btn_clear)
         layout.addLayout(bar)
 
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
         self.logs_table = QTableWidget(0, 10)
         self.logs_table.setHorizontalHeaderLabels(
-            ["执行时间", "方式", "类型", "结果", "任务名称", "Agent", "匹配目标", "目标对话", "错误码", "详情 / 耗时"]
+            ["执行时间", "方式", "类型", "结果", "任务名称", "Agent", "匹配目标", "目标对话", "错误码", "详情摘要 / 耗时"]
         )
         self.logs_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.logs_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.logs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.logs_table.setAlternatingRowColors(True)
         self.logs_table.verticalHeader().setVisible(False)
+        self.logs_table.itemSelectionChanged.connect(self._on_log_selection_changed)
+        self.logs_table.doubleClicked.connect(self._open_selected_log_dialog)
         hdr = self.logs_table.horizontalHeader()
         for col in (0, 1, 2, 3, 5, 8):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
@@ -313,7 +369,24 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.logs_table, 1)
+        splitter.addWidget(self.logs_table)
+
+        detail_wrap = QWidget()
+        d_lay = QVBoxLayout(detail_wrap)
+        d_lay.setContentsMargins(0, 6, 0, 0)
+        d_lay.setSpacing(4)
+        d_lbl = QLabel("选中记录的完整输出 / 报错详情（可选中复制）：")
+        d_lbl.setStyleSheet("color: #475569; font-weight: 600; font-size: 12px;")
+        self.log_detail_view = QPlainTextEdit()
+        self.log_detail_view.setReadOnly(True)
+        self.log_detail_view.setMinimumHeight(110)
+        self.log_detail_view.setPlaceholderText("在上方表格中点击任意一条执行记录，此处将展示完整报错原因、命令输出与回复摘要。")
+        d_lay.addWidget(d_lbl)
+        d_lay.addWidget(self.log_detail_view, 1)
+        splitter.addWidget(detail_wrap)
+
+        splitter.setSizes([340, 160])
+        layout.addWidget(splitter, 1)
 
         return tab
 
@@ -457,6 +530,10 @@ class MainWindow(QMainWindow):
             remark = task.last_error if task.last_error else (
                 f"已执行于 {task.executed_at.replace('T', ' ')}" if task.executed_at else ""
             )
+            remark_first_line = remark.splitlines()[0] if remark else ""
+            remark_item = QTableWidgetItem(remark_first_line)
+            if remark:
+                remark_item.setToolTip(remark[:1200])
 
             mode_item = QTableWidgetItem(task.execution_mode.short_label)
             mode_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -478,13 +555,14 @@ class MainWindow(QMainWindow):
                 QTableWidgetItem(task.scheduled_at.replace("T", " ")),
                 post_action_item,
                 QTableWidgetItem(msg_preview),
-                QTableWidgetItem(remark),
+                remark_item,
             ]
             for col, item in enumerate(values):
                 self.tasks_table.setItem(row, col, item)
 
     def _refresh_logs_table(self) -> None:
         logs = self.storage.list_logs(limit=200)
+        self._logs_cache = logs
         self.logs_table.setRowCount(len(logs))
         for row, log in enumerate(logs):
             res_item = QTableWidgetItem("成功" if log.success else "失败")
@@ -501,7 +579,11 @@ class MainWindow(QMainWindow):
                 QColor("#047857") if log.execution_mode == ExecutionMode.CLI.value else QColor("#1D4ED8")
             )
 
-            detail_text = f"{log.detail} ({log.duration_ms} ms)"
+            first_line = log.detail.splitlines()[0] if log.detail else ""
+            detail_item = QTableWidgetItem(f"{first_line} ({log.duration_ms} ms)")
+            if log.detail:
+                detail_item.setToolTip(log.detail[:1200])
+
             values = [
                 QTableWidgetItem(log.executed_at.replace("T", " ")),
                 mode_item,
@@ -512,10 +594,82 @@ class MainWindow(QMainWindow):
                 QTableWidgetItem(log.target_window),
                 QTableWidgetItem(log.target_conversation),
                 QTableWidgetItem(log.error_code or "-"),
-                QTableWidgetItem(detail_text),
+                detail_item,
             ]
             for col, item in enumerate(values):
                 self.logs_table.setItem(row, col, item)
+        if logs and self.logs_table.currentRow() < 0:
+            self.logs_table.selectRow(0)
+        elif not logs:
+            self.log_detail_view.clear()
+
+    @staticmethod
+    def _format_log_detail_text(log: ExecutionLog) -> str:
+        mode_text = "CLI 命令行请求" if log.execution_mode == ExecutionMode.CLI.value else "桌面 UI 模拟"
+        status_text = "成功" if log.success else "失败"
+        kind_text = "定位演练" if log.dry_run else "正式发送"
+        return (
+            f"执行时间: {log.executed_at.replace('T', ' ')}\n"
+            f"任务名称: {log.task_name}\n"
+            f"执行方式: {mode_text} | 类型: {kind_text} | 结果: {status_text} | 耗时: {log.duration_ms} ms\n"
+            f"目标 Agent: {log.agent_type} | 匹配目标: {log.target_window} | 目标对话: {log.target_conversation}\n"
+            f"错误码: {log.error_code or '-'}\n"
+            f"消息摘要: {log.message_preview}\n"
+            f"{'-' * 64}\n"
+            f"{log.detail}"
+        )
+
+    def _selected_log(self) -> Optional[ExecutionLog]:
+        row = self.logs_table.currentRow()
+        if 0 <= row < len(self._logs_cache):
+            return self._logs_cache[row]
+        return None
+
+    def _on_log_selection_changed(self) -> None:
+        log = self._selected_log()
+        if log is None:
+            self.log_detail_view.clear()
+            return
+        self.log_detail_view.setPlainText(self._format_log_detail_text(log))
+
+    def _open_selected_log_dialog(self) -> None:
+        log = self._selected_log()
+        if log is None:
+            QMessageBox.information(self, "未选中日志", "请先在执行日志列表中选择一条记录。")
+            return
+        dlg = TextDetailDialog(
+            f"执行日志详情 — {log.task_name}",
+            self._format_log_detail_text(log),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _copy_selected_log_detail(self) -> None:
+        log = self._selected_log()
+        if log is None:
+            QMessageBox.information(self, "未选中日志", "请先选择一条执行日志。")
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._format_log_detail_text(log))
+            QMessageBox.information(self, "已复制", "已将该条执行日志的完整详情复制到剪贴板。")
+
+    def _view_selected_task_remark(self) -> None:
+        task = self._selected_task()
+        if task is None:
+            QMessageBox.information(self, "未选中任务", "请先在任务列表中选择一条任务。")
+            return
+        body = (
+            f"任务名称: {task.name}\n"
+            f"执行方式: {task.execution_mode.display_name} | Agent: {task.agent_type.display_name}\n"
+            f"目标会话: {task.target_summary()}\n"
+            f"计划时间: {task.scheduled_at.replace('T', ' ')} | 状态: {task.status.display_name}\n"
+            f"最近执行: {(task.executed_at or '-').replace('T', ' ')}\n"
+            f"{'-' * 64}\n"
+            f"{task.last_error or '(当前无报错信息)'}"
+        )
+        dlg = TextDetailDialog(f"任务状态与报错详情 — {task.name}", body, parent=self)
+        dlg.exec()
 
     def _selected_task(self) -> Optional[ScheduledTask]:
         row = self.tasks_table.currentRow()

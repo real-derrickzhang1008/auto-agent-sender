@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from auto_agent_sender.cli_engine import (
     AntigravityCLIRunner,
     CodexCLIRunner,
+    extract_cli_error_summary,
     match_cli_conversation,
     parse_agy_conversations_output,
 )
@@ -233,6 +234,131 @@ c77dfabb-cc9a-46f7-9f2c-66e2864125ab  2.1 MB    2026-12-29 18:54  active  最新
         self.assertEqual(ui_task.name, "UI任务名")
         self.assertEqual(ui_task.conversation_title, "DSH")
         self.assertEqual(ui_task.message, "发到桌面窗口")
+
+    def test_error_summary_preserves_trailing_usage_limit_error(self) -> None:
+        banner_stderr = (
+            "OpenAI Codex v0.180.0\n"
+            "--------\n"
+            "workdir: C:\\Users\\test\\proj\n"
+            "model: gpt-6.3-astra\n"
+            "provider: openai\n"
+            "approval: on-request\n"
+            "sandbox: custom permissions\n"
+            "reasoning effort: high\n"
+            "reasoning summaries: none\n"
+            "ERROR: You've hit your usage limit. Please try again later.\n"
+        )
+        headline, full = extract_cli_error_summary(banner_stderr, "", 1)
+        self.assertIn("额度已达上限", headline)
+        self.assertIn("You've hit your usage limit", headline)
+        self.assertIn("[STDERR]", full)
+        self.assertIn("You've hit your usage limit", full)
+
+    def test_codex_thread_store_conflict_falls_back_to_codex_queue(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, input=None, **_kwargs):
+            calls.append(list(argv))
+            if "exec" in argv:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr=(
+                        "2026-12-30T00:15:01Z ERROR codex_core::session::session: "
+                        "failed to initialize thread persistence: thread-store conflict: "
+                        "thread 01a2c118-fe36-76f3-82a5-f871e0200b65 already has an active writer"
+                    ),
+                )
+            # Second call is `codex queue`
+            return subprocess.CompletedProcess(argv, 0, stdout="Queued message for thread 01a2c118", stderr="")
+
+        work_dir = self.tmp_path / "proj"
+        work_dir.mkdir()
+        runner = CodexCLIRunner(codex_home=self.tmp_path, subprocess_runner=fake_run)
+        runner.find_executable = lambda: r"C:\codex\bin\codex.exe"  # type: ignore[method-assign]
+        runner.list_history = lambda limit=80: [  # type: ignore[method-assign]
+            CLIConversationItem("01a2c118-fe36-76f3-82a5-f871e0200b65", "主项目开发", cwd=str(work_dir))
+        ]
+
+        task = ScheduledTask(
+            name="续聊活跃线程",
+            agent_type=AgentType.CODEX,
+            execution_mode=ExecutionMode.CLI,
+            target_mode=TargetMode.SPECIFIC_CONVERSATION,
+            conversation_title="主项目开发",
+            cli_session_id="01a2c118-fe36-76f3-82a5-f871e0200b65",
+            message="继续开发\n第二行",
+            scheduled_at="2026-12-30T09:15:00",
+        )
+        res = runner.execute_send(task, dry_run=False)
+        self.assertTrue(res.success, res.detail)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][:3], [r"C:\codex\bin\codex.exe", "exec", "resume"])
+        self.assertEqual(
+            calls[1],
+            [
+                r"C:\codex\bin\codex.exe",
+                "queue",
+                "--thread",
+                "01a2c118-fe36-76f3-82a5-f871e0200b65",
+                "--message",
+                "继续开发\n第二行",
+                "--resume",
+                "-C",
+                str(work_dir),
+            ],
+        )
+        self.assertIn("codex queue", res.detail)
+
+    def test_codex_thread_store_conflict_reports_clear_error_if_queue_also_fails(self) -> None:
+        def fake_run(argv, input=None, **_kwargs):
+            if "exec" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr="thread-store conflict: thread abc already has an active writer"
+                )
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Error: failed to queue session message")
+
+        runner = CodexCLIRunner(codex_home=self.tmp_path, subprocess_runner=fake_run)
+        runner.find_executable = lambda: r"C:\codex\bin\codex.exe"  # type: ignore[method-assign]
+        runner.list_history = lambda limit=80: [  # type: ignore[method-assign]
+            CLIConversationItem("01a2c118-fe36-76f3-82a5-f871e0200b65", "主项目开发")
+        ]
+        task = ScheduledTask(
+            name="续聊失败测试",
+            agent_type=AgentType.CODEX,
+            execution_mode=ExecutionMode.CLI,
+            target_mode=TargetMode.SPECIFIC_CONVERSATION,
+            conversation_title="主项目开发",
+            cli_session_id="01a2c118-fe36-76f3-82a5-f871e0200b65",
+            message="hi",
+            scheduled_at="2026-12-30T09:15:00",
+        )
+        res = runner.execute_send(task, dry_run=False)
+        self.assertFalse(res.success)
+        self.assertEqual(res.error_code, "CLI_THREAD_LOCKED")
+        self.assertIn("桌面 UI 模拟", res.detail)
+        self.assertIn("failed to queue session message", res.detail)
+
+    def test_resolve_native_codex_exe(self) -> None:
+        fake_npm = self.tmp_path / "npm"
+        native_bin = (
+            fake_npm
+            / "node_modules"
+            / "@openai"
+            / "codex"
+            / "node_modules"
+            / "@openai"
+            / "codex-win32-x64"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        native_bin.parent.mkdir(parents=True)
+        native_bin.write_bytes(b"MZ")
+        resolved = CodexCLIRunner._resolve_native_codex_exe(fake_npm)
+        self.assertEqual(resolved, str(native_bin))
 
 
 if __name__ == "__main__":
